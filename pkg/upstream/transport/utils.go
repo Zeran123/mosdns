@@ -116,7 +116,7 @@ func (t *idleTimer) reset(d time.Duration) {
 		if d <= 0 {
 			d = t.d
 		}
-		if !t.t.Reset(t.d) {
+		if !t.t.Reset(d) {
 			t.stopped = true
 			// re-activated. stop it
 			t.t.Stop()

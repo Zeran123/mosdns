@@ -79,13 +79,18 @@ func (a *Args) init() {
 	utils.SetDefaultUnsignNum(&a.DumpInterval, 600)
 }
 
+type pendingQuery struct {
+	owner uint32
+	done  chan struct{}
+}
+
 type Cache struct {
 	args *Args
 
 	logger       *zap.Logger
 	backend      *cache.Cache[key, *item]
 	lazyUpdateSF singleflight.Group
-	pending      sync.Map // msgKey -> chan struct{}, closed when the first miss finishes
+	pending      sync.Map // msgKey -> pendingQuery
 	closeOnce    sync.Once
 	closeNotify  chan struct{}
 	updatedKey   atomic.Uint64
@@ -199,9 +204,14 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	if cachedResp == nil {
 		// Wait for the first lookup, but always run each caller's own chain.
 		done := make(chan struct{})
-		if active, loaded := c.pending.LoadOrStore(msgKey, done); loaded {
+		if active, loaded := c.pending.LoadOrStore(msgKey, pendingQuery{qCtx.Id(), done}); loaded {
+			pending := active.(pendingQuery)
+			if pending.owner == qCtx.Id() {
+				// A nested sequence reached the same cache. The outer call will store the reply.
+				return next.ExecNext(ctx, qCtx)
+			}
 			select {
-			case <-active.(chan struct{}):
+			case <-pending.done:
 			case <-ctx.Done():
 				return ctx.Err()
 			}

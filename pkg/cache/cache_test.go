@@ -96,3 +96,32 @@ func Test_memCache_race(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRangeDoesNotBlockSameShard(t *testing.T) {
+	c := New[testKey, int](Opts{Size: 1024})
+	defer c.Close()
+	expires := time.Now().Add(time.Minute)
+	c.Store(1, 1, expires)
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	go c.Range(func(k testKey, v int, exp time.Time) error {
+		close(entered)
+		<-release
+		return nil
+	})
+	<-entered
+	result := make(chan int, 1)
+	go func() {
+		c.Store(1, 2, expires)
+		v, _, _ := c.Get(1)
+		result <- v
+	}()
+	select {
+	case v := <-result:
+		if v != 2 {
+			t.Fatalf("got %d", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cache access blocked by export")
+	}
+}

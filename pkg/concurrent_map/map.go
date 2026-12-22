@@ -78,6 +78,35 @@ func (m *Map[K, V]) TestAndSet(key K, f func(v V, ok bool) (newV V, setV, delV b
 	m.getShard(key).testAndSet(key, f)
 }
 
+type entry[K, V any] struct {
+	key   K
+	value V
+}
+
+// Range takes a shallow snapshot of one shard at a time and calls f without locks.
+func (m *Map[K, V]) Range(f func(K, V) error) error {
+	var entries []entry[K, V]
+	for i := range m.shards {
+		s := &m.shards[i]
+		s.l.RLock()
+		entries = entries[:0]
+		if cap(entries) < len(s.m) {
+			entries = make([]entry[K, V], 0, len(s.m))
+		}
+		for k, v := range s.m {
+			entries = append(entries, entry[K, V]{k, v})
+		}
+		s.l.RUnlock()
+
+		for _, e := range entries {
+			if err := f(e.key, e.value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (m *Map[K, V]) RangeDo(f func(k K, v V) (newV V, setV, delV bool, err error)) error {
 	for i := range m.shards {
 		if err := m.shards[i].rangeDo(f); err != nil {
@@ -124,10 +153,10 @@ func (m *shard[K, V]) get(key K) (V, bool) {
 func (m *shard[K, V]) set(key K, v V) {
 	m.l.Lock()
 	defer m.l.Unlock()
-	if m.max > 0 && len(m.m)+1 > m.max {
-		for k := range m.m {
-			delete(m.m, k)
-			if len(m.m)+1 <= m.max {
+	if m.max > 0 && len(m.m) >= m.max {
+		if _, exists := m.m[key]; !exists {
+			for k := range m.m {
+				delete(m.m, k)
 				break
 			}
 		}
@@ -161,8 +190,8 @@ func (m *shard[K, V]) len() int {
 }
 
 func (m *shard[K, V]) flush() {
-	m.l.RLock()
-	defer m.l.RUnlock()
+	m.l.Lock()
+	defer m.l.Unlock()
 	m.m = make(map[K]V)
 }
 

@@ -188,3 +188,20 @@ func Benchmark_RWMutexMap_Get_And_Set(b *testing.B) {
 		}
 	})
 }
+
+func TestUpdateFullShard(t *testing.T) {
+	m := NewMapCache[testMapHashable, int](mapShardSize * 4)
+	for i := 0; i < 4; i++ {
+		m.Set(testMapHashable(i*mapShardSize), i)
+	}
+	for i := 0; i < 4; i++ {
+		m.Set(testMapHashable(i*mapShardSize), i+10)
+		if m.Len() != 4 {
+			t.Fatalf("overwrite evicted an entry, size %d", m.Len())
+		}
+	}
+	m.Set(4*mapShardSize, 5)
+	if m.Len() != 4 {
+		t.Fatalf("new key exceeded capacity, size %d", m.Len())
+	}
+}

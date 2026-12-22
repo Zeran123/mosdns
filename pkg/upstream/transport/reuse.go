@@ -51,7 +51,7 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m *dns.Msg) (*
 	attempt := 0
 	for {
 		attempt++
-		conn, isNewConn, err := t.getReusableConn()
+		conn, reused, err := t.getReusableConn()
 		if err != nil {
 			return nil, err
 		}
@@ -59,7 +59,7 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m *dns.Msg) (*
 		r, err := conn.exchange(ctx, m)
 		t.releaseReusableConn(conn, err)
 		if err != nil {
-			if !isNewConn && attempt <= maxAttempt && ctx.Err() == nil {
+			if reused && attempt < maxAttempt && ctx.Err() == nil {
 				continue
 			}
 			return nil, err
