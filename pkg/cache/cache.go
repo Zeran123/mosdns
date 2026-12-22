@@ -98,13 +98,11 @@ func (c *Cache[K, V]) Get(key K) (v V, expirationTime time.Time, ok bool) {
 	return
 }
 
-// Range calls f through all entries. If f returns an error, the same error will be returned
-// by Range.
+// Range calls f outside the shard locks and stops on the first error.
 func (c *Cache[K, V]) Range(f func(key K, v V, expirationTime time.Time) error) error {
-	cf := func(key K, v *elem[V]) (newV *elem[V], setV bool, delV bool, err error) {
-		return nil, false, false, f(key, v.v, v.expirationTime)
-	}
-	return c.m.RangeDo(cf)
+	return c.m.Range(func(key K, v *elem[V]) error {
+		return f(key, v.v, v.expirationTime)
+	})
 }
 
 // Store stores this kv in cache. If expirationTime is before time.Now(),
