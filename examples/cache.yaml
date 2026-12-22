@@ -1,0 +1,30 @@
+# 启动方式：mosdns start -c examples/cache.yaml
+plugins:
+  - tag: forward_ali
+    type: forward
+    args:
+      upstreams:
+        - addr: "tcp://223.5.5.5"
+          tag: ali
+
+  # 两个入口共享缓存，命中后直接返回，不使用过期记录。
+  - tag: dns_cache
+    type: cache
+    args:
+      size: 4096
+  - tag: resolve
+    type: sequence
+    args:
+      - exec: $dns_cache
+      - matches: [has_resp]
+        exec: accept
+      - exec: $forward_ali
+
+  - type: udp_server
+    args:
+      entry: resolve
+      listen: 127.0.0.1:1053
+  - type: tcp_server
+    args:
+      entry: resolve
+      listen: 127.0.0.1:1053

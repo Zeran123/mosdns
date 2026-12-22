@@ -20,6 +20,7 @@
 package cache
 
 import (
+	"encoding/binary"
 	"hash/maphash"
 	"time"
 
@@ -49,11 +50,15 @@ func getMsgKey(q *dns.Msg) string {
 		adBit = 1 << iota
 		cdBit
 		doBit
+		rdBit
+		// Keep keys distinct from old cache dumps with truncated query types.
+		fullQuestionBit
 	)
 
-	question := q.Question[0]
-	buf := make([]byte, 1+2+1+len(question.Name)) // bits + qtype + qname length + qname
-	b := byte(0)
+	b := byte(fullQuestionBit)
+	if q.RecursionDesired {
+		b |= rdBit
+	}
 	// RFC 6840 5.7: The AD bit in a query as a signal
 	// indicating that the requester understands and is interested in the
 	// value of the AD bit in the response.
@@ -63,14 +68,23 @@ func getMsgKey(q *dns.Msg) string {
 	if q.CheckingDisabled {
 		b = b | cdBit
 	}
-	if opt := q.IsEdns0(); opt != nil && opt.Do() {
-		b = b | doBit
+	if len(q.Extra) > 0 {
+		// Only plain EDNS can be shared. Options such as ECS depend on the client.
+		opt, ok := q.Extra[0].(*dns.OPT)
+		if len(q.Extra) != 1 || !ok || opt.Version() != 0 || len(opt.Option) != 0 {
+			return ""
+		}
+		if opt.Do() {
+			b |= doBit
+		}
 	}
+
+	question := q.Question[0]
+	buf := make([]byte, 5+len(question.Name)) // flags + qtype + qclass + qname
 	buf[0] = b
-	buf[1] = byte(question.Qtype << 8)
-	buf[2] = byte(question.Qtype)
-	buf[3] = byte(len(question.Name))
-	copy(buf[4:], question.Name)
+	binary.BigEndian.PutUint16(buf[1:3], question.Qtype)
+	binary.BigEndian.PutUint16(buf[3:5], question.Qclass)
+	copy(buf[5:], question.Name)
 	return utils.BytesToStringUnsafe(buf)
 }
 
