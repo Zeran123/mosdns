@@ -85,7 +85,14 @@ func getMsgKey(q *dns.Msg) string {
 	buf = append(buf, '/')
 	buf = strconv.AppendUint(buf, uint64(question.Qclass), 10)
 	buf = append(buf, '/')
-	buf = append(buf, question.Name...)
+	// Fold ASCII letters only. The question in the reply retains the client's case.
+	for i := 0; i < len(question.Name); i++ {
+		ch := question.Name[i]
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		buf = append(buf, ch)
+	}
 	return utils.BytesToStringUnsafe(buf)
 }
 

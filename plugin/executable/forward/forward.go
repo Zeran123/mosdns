@@ -246,26 +246,33 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		err error
 	}
 
-	resChan := make(chan res)
-	done := make(chan struct{})
-	defer close(done)
-
-	qc := qCtx.Q().Copy()
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	resChan := make(chan res, mcq)
 	uqid := qCtx.Id()
 	sent := 0
+	var selected [maxConcurrentQueries]UpstreamConfig
+upstreams:
 	for u := range us {
-		if sent > mcq {
+		if sent >= mcq {
 			break
 		}
+		cfg := u.cfg
+		cfg.Tag = "" // Multiple tags can refer to the same upstream.
+		for _, prev := range selected[:sent] {
+			if prev == cfg {
+				continue upstreams
+			}
+		}
+		selected[sent] = cfg
 		sent++
 
 		u := u
+		// Packing a message can modify its OPT record.
+		qc := qCtx.Q().Copy()
 		go func() {
-			// Give each upstream a fixed timeout to finsh the query.
-			upstreamCtx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-			defer cancel()
-			r, err := u.ExchangeContext(upstreamCtx, qc)
-			if err != nil {
+			r, err := u.ExchangeContext(ctx, qc)
+			if err != nil && ctx.Err() != context.Canceled {
 				f.logger.Warn(
 					"upstream error",
 					zap.Uint32("uqid", uqid),
@@ -274,10 +281,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 					zap.Error(err),
 				)
 			}
-			select {
-			case resChan <- res{r: r, err: err, u: u}:
-			case <-done:
-			}
+			resChan <- res{r: r, err: err, u: u}
 		}()
 	}
 

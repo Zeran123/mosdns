@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
-	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server/dns_handler"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
@@ -109,16 +108,7 @@ func (s *TCPServer) ServeTCP(l net.Listener) error {
 						c.Close()
 						return
 					}
-					r := qCtx.R()
-
-					b, buf, err := pool.PackBuffer(r)
-					if err != nil {
-						s.opts.Logger.Error("failed to unpack handler's response", zap.Error(err), zap.Stringer("msg", r))
-						return
-					}
-					defer pool.ReleaseBuf(buf)
-
-					if _, err := dnsutils.WriteRawMsgToTCP(c, b); err != nil {
+					if _, err := dnsutils.WriteMsgToTCP(c, qCtx.R()); err != nil {
 						s.opts.Logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
 						return
 					}
