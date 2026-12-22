@@ -231,10 +231,10 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 			cacheTtl = msgTtl
 		} else {
 			msgTtl = time.Duration(minTTL) * time.Second
-			if lazyCacheTtl > 0 {
-				cacheTtl = time.Duration(lazyCacheTtl) * time.Second
-			} else {
-				cacheTtl = msgTtl
+			// Lazy caching may extend retention, never shorten a fresh answer.
+			cacheTtl = msgTtl
+			if lazy := time.Duration(lazyCacheTtl) * time.Second; lazy > msgTtl {
+				cacheTtl = lazy
 			}
 		}
 	}

@@ -124,10 +124,10 @@ func (m *shard[K, V]) get(key K) (V, bool) {
 func (m *shard[K, V]) set(key K, v V) {
 	m.l.Lock()
 	defer m.l.Unlock()
-	if m.max > 0 && len(m.m)+1 > m.max {
-		for k := range m.m {
-			delete(m.m, k)
-			if len(m.m)+1 <= m.max {
+	if m.max > 0 && len(m.m) >= m.max {
+		if _, exists := m.m[key]; !exists {
+			for k := range m.m {
+				delete(m.m, k)
 				break
 			}
 		}

@@ -156,18 +156,13 @@ func (dc *dnsConn) dialAndRead() {
 
 // readLoop reads dnsConn until dnsConn was closed or there was a read error.
 func (dc *dnsConn) readLoop() {
-	idleTimeout := dc.IdleTimeout
-	if idleTimeout <= 0 {
-		idleTimeout = defaultIdleTimeout
-	}
-
 	for {
-		dc.cIdleTimer.reset(0)
 		r, _, err := dc.ReadFunc(dc.c)
 		if err != nil {
 			dc.closeWithErr(err) // abort this connection.
 			return
 		}
+		dc.cIdleTimer.reset(0)
 		dc.statWaitingReply.Store(false)
 
 		resChan := dc.getQueueC(r.Id)

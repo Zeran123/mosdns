@@ -94,3 +94,15 @@ func Test_sliceAdd(t *testing.T) {
 		t.Fatal("pop latest s failed")
 	}
 }
+
+func TestTimerUsesReplyTimeout(t *testing.T) {
+	fired := make(chan struct{})
+	timer := newIdleTimer(time.Minute, func() { close(fired) })
+	defer timer.stop()
+	timer.reset(10 * time.Millisecond)
+	select {
+	case <-fired:
+	case <-time.After(time.Second):
+		t.Fatal("reply timeout was ignored")
+	}
+}

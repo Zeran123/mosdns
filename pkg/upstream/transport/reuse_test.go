@@ -22,6 +22,7 @@ package transport
 import (
 	"context"
 	"github.com/miekg/dns"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -95,5 +96,33 @@ func testReuseConnTransport(t *testing.T, ioOpts IOOpts) {
 	}
 	if il > connsNum {
 		t.Fatalf("max %d active conn, but got %d idled conn(s)", connsNum, pl)
+	}
+}
+
+func TestRetryOnlyOnReusedConnection(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		writes := 0
+		rt := NewReuseConnTransport(ReuseConnOpts{IOOpts: IOOpts{
+			DialFunc: dial, ReadFunc: read, WriteFunc: func(w io.Writer, q *dns.Msg) (int, error) {
+				writes++
+				if !warm || writes == 2 {
+					return writeErr(w, q)
+				}
+				return write(w, q)
+			},
+		}})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		q := new(dns.Msg).SetQuestion("example.org.", dns.TypeA)
+		if warm {
+			if _, err := rt.ExchangeContext(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := rt.ExchangeContext(ctx, q)
+		cancel()
+		rt.Close()
+		if warm && (err != nil || writes != 3) || !warm && (err == nil || writes != 1) {
+			t.Errorf("warm=%v writes=%d err=%v", warm, writes, err)
+		}
 	}
 }
