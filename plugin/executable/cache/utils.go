@@ -27,6 +27,7 @@ import (
 	"golang.org/x/exp/constraints"
 	"hash/maphash"
 	"math/rand"
+	"strconv"
 	"time"
 )
 
@@ -49,11 +50,13 @@ func getMsgKey(q *dns.Msg) string {
 		adBit = 1 << iota
 		cdBit
 		doBit
+		rdBit
 	)
 
-	question := q.Question[0]
-	buf := make([]byte, 1+2+1+len(question.Name)) // bits + qtype + qname length + qname
 	b := byte(0)
+	if q.RecursionDesired {
+		b |= rdBit
+	}
 	// RFC 6840 5.7: The AD bit in a query as a signal
 	// indicating that the requester understands and is interested in the
 	// value of the AD bit in the response.
@@ -63,14 +66,26 @@ func getMsgKey(q *dns.Msg) string {
 	if q.CheckingDisabled {
 		b = b | cdBit
 	}
-	if opt := q.IsEdns0(); opt != nil && opt.Do() {
-		b = b | doBit
+	if len(q.Extra) > 0 {
+		// Only plain EDNS can be shared. Options such as ECS depend on the client.
+		opt, ok := q.Extra[0].(*dns.OPT)
+		if len(q.Extra) != 1 || !ok || opt.Version() != 0 || len(opt.Option) != 0 {
+			return ""
+		}
+		if opt.Do() {
+			b |= doBit
+		}
 	}
+
+	// Cache dumps store keys as protobuf strings. Keep both uint16 fields UTF-8 safe.
+	question := q.Question[0]
+	buf := make([]byte, 1, 1+5+1+5+1+len(question.Name))
 	buf[0] = b
-	buf[1] = byte(question.Qtype << 8)
-	buf[2] = byte(question.Qtype)
-	buf[3] = byte(len(question.Name))
-	copy(buf[4:], question.Name)
+	buf = strconv.AppendUint(buf, uint64(question.Qtype), 10)
+	buf = append(buf, '/')
+	buf = strconv.AppendUint(buf, uint64(question.Qclass), 10)
+	buf = append(buf, '/')
+	buf = append(buf, question.Name...)
 	return utils.BytesToStringUnsafe(buf)
 }
 

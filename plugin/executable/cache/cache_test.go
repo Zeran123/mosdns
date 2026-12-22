@@ -27,6 +27,36 @@ import (
 	"time"
 )
 
+func TestMsgKey(t *testing.T) {
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	k := getMsgKey(q)
+	repeat := q.Copy()
+	repeat.Id++
+	if k == "" || getMsgKey(repeat) != k {
+		t.Fatal("request IDs should share a cache entry")
+	}
+
+	caa := new(dns.Msg).SetQuestion("example.com.", dns.TypeCAA) // 257, same low byte as A
+	chaos := q.Copy()
+	chaos.Question[0].Qclass = dns.ClassCHAOS
+	nonRecursive := q.Copy()
+	nonRecursive.RecursionDesired = false
+	for _, other := range []*dns.Msg{caa, chaos, nonRecursive, q.Copy().SetEdns0(1232, true)} {
+		if getMsgKey(other) == k {
+			t.Errorf("unexpected cache collision with %v", other)
+		}
+	}
+
+	edns := q.Copy().SetEdns0(1232, false)
+	if getMsgKey(edns) == "" {
+		t.Fatal("plain EDNS should be cacheable")
+	}
+	edns.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET}}
+	if getMsgKey(edns) != "" {
+		t.Fatal("client subnet queries must bypass the shared cache")
+	}
+}
+
 func Test_cachePlugin_Dump(t *testing.T) {
 	c := NewCache(&Args{Size: 16 * dumpBlockSize}, Opts{}) // Big enough to create dump fragments.
 
