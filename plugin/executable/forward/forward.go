@@ -285,6 +285,7 @@ upstreams:
 		}()
 	}
 
+	var fallback *dns.Msg
 	es := new(utils.Errors)
 	for i := 0; i < sent; i++ {
 		select {
@@ -297,11 +298,23 @@ upstreams:
 				})
 				continue
 			}
-			return r, nil
+			if r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError {
+				return r, nil
+			}
+			// Keep a DNS error only as a fallback while other upstreams are pending.
+			if fallback == nil {
+				fallback = r
+			}
 		case <-ctx.Done():
+			if ctx.Err() == context.DeadlineExceeded && fallback != nil {
+				return fallback, nil
+			}
 			es.Append(fmt.Errorf("exchange: %w", ctx.Err()))
 			return nil, es
 		}
+	}
+	if fallback != nil {
+		return fallback, nil
 	}
 	return nil, es
 }

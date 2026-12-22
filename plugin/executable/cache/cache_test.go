@@ -169,3 +169,18 @@ func TestSkippedWrite(t *testing.T) {
 		t.Fatal("empty answer counted as a cache write")
 	}
 }
+
+func TestNestedCacheMiss(t *testing.T) {
+	c := NewCache(&Args{}, Opts{})
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	q := query_context.NewContext(new(dns.Msg).SetQuestion("example.org.", dns.TypeA))
+	next := sequence.NewChainWalker([]*sequence.ChainNode{{RE: c}, {RE: sequence.ActionReject{Rcode: dns.RcodeNameError}}}, nil)
+	if err := c.Exec(ctx, q, next); err != nil {
+		t.Fatal(err)
+	}
+	if q.R() == nil || q.R().Rcode != dns.RcodeNameError || c.updatedKey.Load() != 1 {
+		t.Fatalf("reply=%v writes=%d", q.R(), c.updatedKey.Load())
+	}
+}
