@@ -85,6 +85,7 @@ type Cache struct {
 	logger       *zap.Logger
 	backend      *cache.Cache[key, *item]
 	lazyUpdateSF singleflight.Group
+	pending      sync.Map // msgKey -> chan struct{}, closed when the first miss finishes
 	closeOnce    sync.Once
 	closeNotify  chan struct{}
 	updatedKey   atomic.Uint64
@@ -195,6 +196,24 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	}
 
 	cachedResp, lazyHit := getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
+	if cachedResp == nil {
+		// Wait for the first lookup, but always run each caller's own chain.
+		done := make(chan struct{})
+		if active, loaded := c.pending.LoadOrStore(msgKey, done); loaded {
+			select {
+			case <-active.(chan struct{}):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		} else {
+			defer func() {
+				c.pending.Delete(msgKey)
+				close(done)
+			}()
+		}
+		// A lookup may have completed between the initial miss and LoadOrStore.
+		cachedResp, lazyHit = getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
+	}
 	if lazyHit {
 		c.lazyHitTotal.Inc()
 		c.doLazyUpdate(msgKey, qCtx, next)
@@ -202,14 +221,16 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	if cachedResp != nil { // cache hit
 		c.hitTotal.Inc()
 		cachedResp.Id = q.Id // change msg id
+		if len(cachedResp.Question) == 1 {
+			cachedResp.Question[0].Name = q.Question[0].Name
+		}
 		shuffleIP(cachedResp)
 		qCtx.SetResponse(cachedResp)
 	}
 
 	err := next.ExecNext(ctx, qCtx)
 
-	if r := qCtx.R(); r != nil && cachedResp != r { // pointer compare. r is not cachedResp
-		saveRespToCache(msgKey, r, c.backend, c.args.LazyCacheTTL)
+	if r := qCtx.R(); r != nil && r != cachedResp && saveRespToCache(msgKey, r, c.backend, c.args.LazyCacheTTL) {
 		c.updatedKey.Add(1)
 	}
 	return err
@@ -232,9 +253,7 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 			c.logger.Warn("failed to update lazy cache", qCtx.InfoField(), zap.Error(err))
 		}
 
-		r := qCtx.R()
-		if r != nil {
-			saveRespToCache(msgKey, r, c.backend, c.args.LazyCacheTTL)
+		if r := qCtx.R(); r != nil && saveRespToCache(msgKey, r, c.backend, c.args.LazyCacheTTL) {
 			c.updatedKey.Add(1)
 		}
 		c.logger.Debug("lazy cache updated", qCtx.InfoField())
@@ -382,6 +401,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 			Key:                 string(k),
 			CacheExpirationTime: cacheExpirationTime.Unix(),
 			MsgExpirationTime:   v.expirationTime.Unix(),
+			MsgStoredTime:       v.storedTime.Unix(),
 			Msg:                 msg,
 		}
 		block.Entries = append(block.Entries, e)

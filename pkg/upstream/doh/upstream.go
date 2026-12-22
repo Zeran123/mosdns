@@ -94,34 +94,13 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, e
 	// See: https://tools.ietf.org/html/rfc8484#section-6.
 	base64.RawURLEncoding.Encode(urlBuf[p:], wire)
 
-	type result struct {
-		r   *dns.Msg
-		err error
+	ctx, cancel := context.WithTimeout(ctx, defaultDoHTimeout)
+	defer cancel()
+	r, err := u.exchange(ctx, utils.BytesToStringUnsafe(urlBuf))
+	if r != nil {
+		r.Id = q.Id
 	}
-
-	resChan := make(chan *result, 1)
-	go func() {
-		// We overwrite the ctx with a fixed timout context here.
-		// Because the http package may close the underlay connection
-		// if the context is done before the query is completed. This
-		// reduces the connection reuse efficiency.
-		ctx, cancel := context.WithTimeout(context.Background(), defaultDoHTimeout)
-		defer cancel()
-		r, err := u.exchange(ctx, utils.BytesToStringUnsafe(urlBuf))
-		resChan <- &result{r: r, err: err}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-resChan:
-		r := res.r
-		err := res.err
-		if r != nil {
-			r.Id = q.Id
-		}
-		return r, err
-	}
+	return r, err
 }
 
 func (u *Upstream) exchange(ctx context.Context, url string) (*dns.Msg, error) {

@@ -125,7 +125,9 @@ func (uw *upstreamWrapper) ExchangeContext(ctx context.Context, m *dns.Msg) (*dn
 	uw.thread.Dec()
 
 	if err != nil {
-		uw.errTotal.Inc()
+		if ctx.Err() != context.Canceled {
+			uw.errTotal.Inc()
+		}
 	} else {
 		uw.responseLatency.Observe(float64(time.Since(start).Milliseconds()))
 	}
