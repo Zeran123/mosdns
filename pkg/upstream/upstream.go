@@ -22,6 +22,7 @@ package upstream
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
@@ -45,6 +46,8 @@ const (
 	tlsHandshakeTimeout = time.Second * 5
 )
 
+var ErrUnavailable = errors.New("no healthy upstream available")
+
 // Upstream represents a DNS upstream.
 type Upstream interface {
 	// ExchangeContext exchanges query message m to the upstream, and returns
@@ -62,7 +65,10 @@ type Opt struct {
 	// Socks5 specifies the socks5 proxy server that the upstream
 	// will connect though.
 	// Not implemented for udp upstreams and doh upstreams with http/3.
-	Socks5 string
+	Socks5               string
+	Dialers              *DialerPool
+	HTTP2ReadIdleTimeout time.Duration
+	HTTP2PingTimeout     time.Duration
 
 	// SoMark sets the socket SO_MARK option in unix system.
 	SoMark int
@@ -134,6 +140,19 @@ func NewUpstream(addr string, opt Opt) (Upstream, error) {
 		}),
 	}
 
+	tcp, err := opt.tcpDialer(dialer)
+	if err != nil {
+		return nil, err
+	}
+	dialTCP := func(ctx context.Context, addr string) (net.Conn, error) {
+		if opt.Socks5 != "" {
+			// Bound both the connection to the proxy and SOCKS negotiation.
+			dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			ctx = dialCtx
+		}
+		return tcp.DialContext(ctx, "tcp", addr)
+	}
 	switch addrURL.Scheme {
 	case "", "udp":
 		dialAddr := getDialAddrWithPort(addrURL.Host, opt.DialAddr, 53)
@@ -166,7 +185,7 @@ func NewUpstream(addr string, opt Opt) (Upstream, error) {
 		dialAddr := getDialAddrWithPort(addrURL.Host, opt.DialAddr, 53)
 		to := transport.IOOpts{
 			DialFunc: func(ctx context.Context) (io.ReadWriteCloser, error) {
-				c, err := dialTCP(ctx, dialAddr, opt.Socks5, dialer)
+				c, err := dialTCP(ctx, dialAddr)
 				c = wrapConn(c, opt.EventObserver)
 				return c, err
 			},
@@ -192,7 +211,7 @@ func NewUpstream(addr string, opt Opt) (Upstream, error) {
 		dialAddr := getDialAddrWithPort(addrURL.Host, opt.DialAddr, 853)
 		to := transport.IOOpts{
 			DialFunc: func(ctx context.Context) (io.ReadWriteCloser, error) {
-				conn, err := dialTCP(ctx, dialAddr, opt.Socks5, dialer)
+				conn, err := dialTCP(ctx, dialAddr)
 				if err != nil {
 					return nil, err
 				}
@@ -237,7 +256,7 @@ func NewUpstream(addr string, opt Opt) (Upstream, error) {
 		} else {
 			t1 := &http.Transport{
 				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) { // overwrite server addr
-					c, err := dialTCP(ctx, dialAddr, opt.Socks5, dialer)
+					c, err := dialTCP(ctx, dialAddr)
 					c = wrapConn(c, opt.EventObserver)
 					return c, err
 				},
@@ -255,8 +274,14 @@ func NewUpstream(addr string, opt Opt) (Upstream, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to upgrade http2 support, %w", err)
 			}
-			t2.ReadIdleTimeout = time.Second * 30
-			t2.PingTimeout = time.Second * 5
+			t2.ReadIdleTimeout = opt.HTTP2ReadIdleTimeout
+			if t2.ReadIdleTimeout <= 0 {
+				t2.ReadIdleTimeout = 30 * time.Second
+			}
+			t2.PingTimeout = opt.HTTP2PingTimeout
+			if t2.PingTimeout <= 0 {
+				t2.PingTimeout = 5 * time.Second
+			}
 			t = t1
 		}
 

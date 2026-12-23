@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -60,14 +61,19 @@ type Args struct {
 }
 
 type UpstreamConfig struct {
-	Tag                string `yaml:"tag"`
-	Addr               string `yaml:"addr"` // Required.
-	DialAddr           string `yaml:"dial_addr"`
-	IdleTimeout        int    `yaml:"idle_timeout"`
-	MaxConns           int    `yaml:"max_conns"`
-	EnablePipeline     bool   `yaml:"enable_pipeline"`
-	EnableHTTP3        bool   `yaml:"enable_http3"`
-	InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
+	FailureThreshold     int    `yaml:"failure_threshold"`
+	HealthCheckInterval  int    `yaml:"health_check_interval"`
+	Preconnect           bool   `yaml:"preconnect"`
+	HTTP2ReadIdleTimeout int    `yaml:"http2_read_idle_timeout"`
+	HTTP2PingTimeout     int    `yaml:"http2_ping_timeout"`
+	Tag                  string `yaml:"tag"`
+	Addr                 string `yaml:"addr"` // Required.
+	DialAddr             string `yaml:"dial_addr"`
+	IdleTimeout          int    `yaml:"idle_timeout"`
+	MaxConns             int    `yaml:"max_conns"`
+	EnablePipeline       bool   `yaml:"enable_pipeline"`
+	EnableHTTP3          bool   `yaml:"enable_http3"`
+	InsecureSkipVerify   bool   `yaml:"insecure_skip_verify"`
 
 	Socks5       string `yaml:"socks5"`
 	SoMark       int    `yaml:"so_mark"`
@@ -91,7 +97,9 @@ var _ sequence.Executable = (*Forward)(nil)
 var _ sequence.QuickConfigurableExec = (*Forward)(nil)
 
 type Forward struct {
-	args *Args
+	stop     context.CancelFunc
+	monitors sync.WaitGroup
+	args     *Args
 
 	logger       *zap.Logger
 	us           map[*upstreamWrapper]struct{}
@@ -113,7 +121,9 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 		opt.Logger = zap.NewNop()
 	}
 
+	ctx, stop := context.WithCancel(context.Background())
 	f := &Forward{
+		stop:         stop,
 		args:         args,
 		logger:       opt.Logger,
 		us:           make(map[*upstreamWrapper]struct{}),
@@ -127,23 +137,34 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 		utils.SetDefaultString(&c.Bootstrap, args.Bootstrap)
 	}
 
+	dialers := new(upstream.DialerPool)
 	for i, c := range args.Upstreams {
 		if len(c.Addr) == 0 {
+			_ = f.Close()
 			return nil, fmt.Errorf("#%d upstream invalid args, addr is required", i)
 		}
 		applyGlobal(&c)
+		if c.FailureThreshold <= 0 {
+			c.FailureThreshold = 3
+		}
+		if c.HealthCheckInterval <= 0 {
+			c.HealthCheckInterval = 10
+		}
 
 		uw := newWrapper(c, opt.MetricsTag)
 		uOpt := upstream.Opt{
-			DialAddr:       c.DialAddr,
-			Socks5:         c.Socks5,
-			SoMark:         c.SoMark,
-			BindToDevice:   c.BindToDevice,
-			IdleTimeout:    time.Duration(c.IdleTimeout) * time.Second,
-			MaxConns:       c.MaxConns,
-			EnablePipeline: c.EnablePipeline,
-			EnableHTTP3:    c.EnableHTTP3,
-			Bootstrap:      c.Bootstrap,
+			Dialers:              dialers,
+			HTTP2ReadIdleTimeout: time.Duration(c.HTTP2ReadIdleTimeout) * time.Second,
+			HTTP2PingTimeout:     time.Duration(c.HTTP2PingTimeout) * time.Second,
+			DialAddr:             c.DialAddr,
+			Socks5:               c.Socks5,
+			SoMark:               c.SoMark,
+			BindToDevice:         c.BindToDevice,
+			IdleTimeout:          time.Duration(c.IdleTimeout) * time.Second,
+			MaxConns:             c.MaxConns,
+			EnablePipeline:       c.EnablePipeline,
+			EnableHTTP3:          c.EnableHTTP3,
+			Bootstrap:            c.Bootstrap,
 			TLSConfig: &tls.Config{
 				InsecureSkipVerify: c.InsecureSkipVerify,
 				ClientSessionCache: tls.NewLRUClientSessionCache(4),
@@ -169,6 +190,9 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 		}
 	}
 
+	for u := range f.us {
+		f.monitors.Go(func() { u.monitor(ctx) })
+	}
 	return f, nil
 }
 
@@ -221,6 +245,8 @@ func (f *Forward) QuickConfigureExec(args string) (any, error) {
 }
 
 func (f *Forward) Close() error {
+	f.stop()
+	f.monitors.Wait()
 	for u := range f.us {
 		_ = (*u).Close()
 	}
@@ -258,11 +284,17 @@ upstreams:
 			break
 		}
 		cfg := u.cfg
-		cfg.Tag = "" // Multiple tags can refer to the same upstream.
+		// Scheduling options and aliases do not change the destination.
+		cfg.Tag = ""
+		cfg.Preconnect = false
+		cfg.FailureThreshold, cfg.HealthCheckInterval = 0, 0
 		for _, prev := range selected[:sent] {
 			if prev == cfg {
 				continue upstreams
 			}
+		}
+		if !u.reserve() {
+			continue
 		}
 		selected[sent] = cfg
 		sent++
@@ -285,6 +317,9 @@ upstreams:
 		}()
 	}
 
+	if sent == 0 {
+		return nil, upstream.ErrUnavailable
+	}
 	var fallback *dns.Msg
 	es := new(utils.Errors)
 	for i := 0; i < sent; i++ {
