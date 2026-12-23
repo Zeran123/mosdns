@@ -29,7 +29,6 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/doh"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/h3roundtripper"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
-	"github.com/lucas-clemente/quic-go"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
 	"golang.org/x/net/http2"
@@ -226,32 +225,15 @@ func NewUpstream(addr string, opt Opt) (Upstream, error) {
 
 		dialAddr := getDialAddrWithPort(addrURL.Host, opt.DialAddr, 443)
 		var t http.RoundTripper
-		var addonCloser io.Closer // udpConn
+		var addonCloser io.Closer
 		if opt.EnableHTTP3 {
 			lc := net.ListenConfig{Control: getSocketControlFunc(socketOpts{so_mark: opt.SoMark, bind_to_device: opt.BindToDevice})}
 			conn, err := lc.ListenPacket(context.Background(), "udp", "")
 			if err != nil {
 				return nil, fmt.Errorf("failed to init udp socket for quic")
 			}
-			addonCloser = conn
-			t = &h3roundtripper.H3RTHelper{
-				Logger:    opt.Logger,
-				TLSConfig: opt.TLSConfig,
-				QUICConfig: &quic.Config{
-					TokenStore:                     quic.NewLRUTokenStore(4, 8),
-					InitialStreamReceiveWindow:     4 * 1024,
-					MaxStreamReceiveWindow:         4 * 1024,
-					InitialConnectionReceiveWindow: 8 * 1024,
-					MaxConnectionReceiveWindow:     64 * 1024,
-				},
-				DialFunc: func(ctx context.Context, _ string, tlsCfg *tls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
-					ua, err := net.ResolveUDPAddr("udp", dialAddr) // TODO: Support bootstrap.
-					if err != nil {
-						return nil, err
-					}
-					return quic.DialEarlyContext(ctx, conn, ua, addrURL.Host, tlsCfg, cfg)
-				},
-			}
+			h3 := h3roundtripper.New(conn, dialAddr, opt.TLSConfig, idleConnTimeout)
+			t, addonCloser = h3, h3
 		} else {
 			t1 := &http.Transport{
 				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) { // overwrite server addr

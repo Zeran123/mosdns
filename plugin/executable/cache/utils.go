@@ -20,6 +20,8 @@
 package cache
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
@@ -27,7 +29,9 @@ import (
 	"golang.org/x/exp/constraints"
 	"hash/maphash"
 	"math/rand"
+	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -51,6 +55,8 @@ func getMsgKey(q *dns.Msg) string {
 		cdBit
 		doBit
 		rdBit
+		cookieBit
+		ecsBit
 	)
 
 	b := byte(0)
@@ -66,21 +72,59 @@ func getMsgKey(q *dns.Msg) string {
 	if q.CheckingDisabled {
 		b = b | cdBit
 	}
+	var cookie [sha256.Size]byte
+	var subnet netip.Prefix
 	if len(q.Extra) > 0 {
-		// Only plain EDNS can be shared. Options such as ECS depend on the client.
 		opt, ok := q.Extra[0].(*dns.OPT)
-		if len(q.Extra) != 1 || !ok || opt.Version() != 0 || len(opt.Option) != 0 {
+		if len(q.Extra) != 1 || !ok || opt.Version() != 0 {
 			return ""
 		}
 		if opt.Do() {
 			b |= doBit
 		}
+		for _, option := range opt.Option {
+			switch o := option.(type) {
+			case *dns.EDNS0_COOKIE:
+				raw, err := hex.DecodeString(o.Cookie)
+				if b&cookieBit != 0 || err != nil || (len(raw) != 8 && (len(raw) < 16 || len(raw) > 40)) {
+					return ""
+				}
+				// Keep the cookie itself out of the on-disk cache.
+				cookie = sha256.Sum256(raw)
+				b |= cookieBit
+			case *dns.EDNS0_SUBNET:
+				ip, ok := netip.AddrFromSlice(o.Address)
+				if !ok || o.SourceScope != 0 || b&ecsBit != 0 {
+					return ""
+				}
+				if o.Family == 1 {
+					ip = ip.Unmap()
+				}
+				if !(o.Family == 1 && ip.Is4() || o.Family == 2 && ip.Is6()) {
+					return ""
+				}
+				subnet = netip.PrefixFrom(ip, int(o.SourceNetmask)).Masked()
+				if !subnet.IsValid() {
+					return ""
+				}
+				b |= ecsBit
+			default:
+				return ""
+			}
+		}
 	}
 
-	// Cache dumps store keys as protobuf strings. Keep both uint16 fields UTF-8 safe.
+	// Keep keys UTF-8 safe for readers of the v1 dump format.
 	question := q.Question[0]
 	buf := make([]byte, 1, 1+5+1+5+1+len(question.Name))
 	buf[0] = b
+	if b&cookieBit != 0 {
+		buf = hex.AppendEncode(buf, cookie[:])
+	}
+	if b&ecsBit != 0 {
+		buf = subnet.AppendTo(buf)
+		buf = append(buf, ';')
+	}
 	buf = strconv.AppendUint(buf, uint64(question.Qtype), 10)
 	buf = append(buf, '/')
 	buf = strconv.AppendUint(buf, uint64(question.Qclass), 10)
@@ -97,6 +141,8 @@ func getMsgKey(q *dns.Msg) string {
 }
 
 type item struct {
+	hits           atomic.Uint32
+	refreshing     atomic.Bool
 	resp           *dns.Msg
 	storedTime     time.Time
 	expirationTime time.Time
@@ -178,8 +224,9 @@ func min[T constraints.Ordered](a, b T) T {
 // getRespFromCache returns the cached response from cache.
 // The ttl of returned msg will be changed properly.
 // Returned bool indicates whether this response is hit by lazy cache.
+// The last value is the entry to refresh, or nil.
 // Note: Caller SHOULD change the msg id because it's not same as query's.
-func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCacheEnabled bool, lazyTtl int) (*dns.Msg, bool) {
+func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCacheEnabled bool, lazyTtl int) (*dns.Msg, bool, *item) {
 	// Lookup cache
 	v, _, _ := backend.Get(key(msgKey))
 
@@ -191,7 +238,12 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 		if now.Before(v.expirationTime) {
 			r := v.resp.Copy()
 			dnsutils.SubtractTTL(r, uint32(now.Sub(v.storedTime).Seconds()))
-			return r, false
+			// Prefetch positive answers on their third or later hit in the last 10% of life.
+			if lazyCacheEnabled && len(r.Answer) > 0 && v.hits.Add(1) >= 3 &&
+				v.expirationTime.Sub(now) <= min(v.expirationTime.Sub(v.storedTime)/10, 30*time.Second) {
+				return r, false, v
+			}
+			return r, false, nil
 		}
 
 		// Msg expired but cache isn't. This is a lazy cache enabled entry.
@@ -199,12 +251,12 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 		if lazyCacheEnabled {
 			r := v.resp.Copy()
 			dnsutils.SetTTL(r, uint32(lazyTtl))
-			return r, true
+			return r, true, v
 		}
 	}
 
 	// cache miss
-	return nil, false
+	return nil, false, nil
 }
 
 // saveRespToCache saves r to cache backend. It returns false if r
@@ -248,6 +300,6 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 		storedTime:     now,
 		expirationTime: now.Add(msgTtl),
 	}
-	backend.Store(key(msgKey), v, now.Add(cacheTtl))
+	backend.StoreWithFreshUntil(key(msgKey), v, v.expirationTime, now.Add(cacheTtl))
 	return true
 }

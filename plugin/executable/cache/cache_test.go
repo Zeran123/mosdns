@@ -58,7 +58,7 @@ func TestMsgKey(t *testing.T) {
 	}
 	edns.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET}}
 	if getMsgKey(edns) != "" {
-		t.Fatal("client subnet queries must bypass the shared cache")
+		t.Fatal("malformed client subnet must bypass the shared cache")
 	}
 }
 
@@ -151,7 +151,7 @@ func TestConcurrentMissAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := getMsgKey(new(dns.Msg).SetQuestion("example.org.", dns.TypeA))
-	if r, _ := getRespFromCache(k, c.backend, false, 0); r == nil || r.Answer[0].Header().Ttl < 290 {
+	if r, _, _ := getRespFromCache(k, c.backend, false, 0); r == nil || r.Answer[0].Header().Ttl < 290 {
 		t.Errorf("lost TTL after restore: %v", r)
 	}
 }

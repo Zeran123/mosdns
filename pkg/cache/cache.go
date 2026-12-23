@@ -60,6 +60,7 @@ func (opts *Opts) init() {
 }
 
 type elem[V Value] struct {
+	freshUntil     time.Time
 	v              V
 	expirationTime time.Time
 }
@@ -108,17 +109,22 @@ func (c *Cache[K, V]) Range(f func(key K, v V, expirationTime time.Time) error) 
 // Store stores this kv in cache. If expirationTime is before time.Now(),
 // Store is an noop.
 func (c *Cache[K, V]) Store(key K, v V, expirationTime time.Time) {
+	c.StoreWithFreshUntil(key, v, expirationTime, expirationTime)
+}
+
+// StoreWithFreshUntil lets callers retain stale values but evict them before fresh ones.
+func (c *Cache[K, V]) StoreWithFreshUntil(key K, v V, freshUntil, expirationTime time.Time) {
 	now := time.Now()
 	if now.After(expirationTime) {
 		return
 	}
 
 	e := &elem[V]{
+		freshUntil:     freshUntil,
 		v:              v,
 		expirationTime: expirationTime,
 	}
-	c.m.Set(key, e)
-	return
+	c.m.SetPreferEvict(key, e, func(old *elem[V]) bool { return !old.freshUntil.After(now) })
 }
 
 func (c *Cache[K, V]) gcLoop(interval time.Duration) {

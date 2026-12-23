@@ -67,7 +67,7 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 }
 
 func (m *Map[K, V]) Set(key K, v V) {
-	m.getShard(key).set(key, v)
+	m.SetPreferEvict(key, v, nil)
 }
 
 func (m *Map[K, V]) Del(key K) {
@@ -150,18 +150,25 @@ func (m *shard[K, V]) get(key K) (V, bool) {
 	return v, ok
 }
 
-func (m *shard[K, V]) set(key K, v V) {
-	m.l.Lock()
-	defer m.l.Unlock()
-	if m.max > 0 && len(m.m) >= m.max {
-		if _, exists := m.m[key]; !exists {
-			for k := range m.m {
-				delete(m.m, k)
-				break
+// SetPreferEvict prefers an existing matching entry when a shard is full.
+// The predicate runs under the shard lock and must not call back into the map.
+func (m *Map[K, V]) SetPreferEvict(key K, v V, prefer func(V) bool) {
+	s := m.getShard(key)
+	s.l.Lock()
+	defer s.l.Unlock()
+	if s.max > 0 && len(s.m) >= s.max {
+		if _, exists := s.m[key]; !exists {
+			var victim K
+			for k, old := range s.m {
+				victim = k
+				if prefer == nil || prefer(old) {
+					break
+				}
 			}
+			delete(s.m, victim)
 		}
 	}
-	m.m[key] = v
+	s.m[key] = v
 }
 
 func (m *shard[K, V]) del(key K) {

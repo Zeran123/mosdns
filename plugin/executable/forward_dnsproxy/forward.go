@@ -28,7 +28,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
-	"net"
+	"net/netip"
 	"time"
 )
 
@@ -46,6 +46,7 @@ var _ sequence.Executable = (*Forward)(nil)
 
 type Forward struct {
 	upstreams []upstream.Upstream
+	bootstrap []upstream.Upstream
 }
 
 type Args struct {
@@ -72,11 +73,23 @@ func NewForward(args *Args) (*Forward, error) {
 	}
 
 	f := new(Forward)
+	var resolvers upstream.ParallelResolver
+	for _, addr := range args.Bootstrap {
+		r, err := upstream.NewUpstreamResolver(addr, &upstream.Options{Timeout: queryTimeout})
+		if r != nil {
+			f.bootstrap = append(f.bootstrap, r.Upstream)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("bootstrap %s: %w", addr, err)
+		}
+		resolvers = append(resolvers, r)
+	}
 	for i, conf := range args.Upstreams {
-		serverIPAddrs := make([]net.IP, 0, len(conf.IPAddrs))
+		serverIPAddrs := make(upstream.StaticResolver, 0, len(conf.IPAddrs))
 		for _, s := range conf.IPAddrs {
-			ip := net.ParseIP(s)
-			if ip == nil {
+			ip, err := netip.ParseAddr(s)
+			if err != nil {
 				_ = f.Close()
 				return nil, fmt.Errorf("invalid ip addr %s", s)
 			}
@@ -84,10 +97,13 @@ func NewForward(args *Args) (*Forward, error) {
 		}
 
 		opt := &upstream.Options{
-			Bootstrap:          args.Bootstrap,
 			Timeout:            queryTimeout,
-			ServerIPAddrs:      serverIPAddrs,
 			InsecureSkipVerify: args.InsecureSkipVerify,
+		}
+		if len(serverIPAddrs) > 0 {
+			opt.Bootstrap = serverIPAddrs
+		} else if len(resolvers) > 0 {
+			opt.Bootstrap = resolvers
 		}
 		u, err := upstream.AddressToUpstream(conf.Addr, opt)
 		if err != nil {
@@ -139,6 +155,9 @@ func (f *Forward) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, upstream.
 
 func (f *Forward) Close() error {
 	for _, u := range f.upstreams {
+		_ = u.Close()
+	}
+	for _, u := range f.bootstrap {
 		_ = u.Close()
 	}
 	return nil

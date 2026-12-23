@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
+	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
@@ -35,7 +36,6 @@ import (
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
-	"golang.org/x/sync/singleflight"
 	"google.golang.org/protobuf/proto"
 	"io"
 	"net/http"
@@ -87,18 +87,19 @@ type pendingQuery struct {
 type Cache struct {
 	args *Args
 
-	logger       *zap.Logger
-	backend      *cache.Cache[key, *item]
-	lazyUpdateSF singleflight.Group
-	pending      sync.Map // msgKey -> pendingQuery
-	closeOnce    sync.Once
-	closeNotify  chan struct{}
-	updatedKey   atomic.Uint64
+	logger      *zap.Logger
+	backend     *cache.Cache[key, *item]
+	refreshCtx  context.Context
+	stopRefresh context.CancelFunc
+	pending     sync.Map // msgKey -> pendingQuery
+	updatedKey  atomic.Uint64
 
-	queryTotal   prometheus.Counter
-	hitTotal     prometheus.Counter
-	lazyHitTotal prometheus.Counter
-	size         prometheus.GaugeFunc
+	queryTotal    prometheus.Counter
+	hitTotal      prometheus.Counter
+	lazyHitTotal  prometheus.Counter
+	freshHitTotal prometheus.Counter
+	refreshTotal  *prometheus.CounterVec
+	size          prometheus.GaugeFunc
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
@@ -144,11 +145,13 @@ func NewCache(args *Args, opts Opts) *Cache {
 
 	backend := cache.New[key, *item](cache.Opts{Size: args.Size})
 	lb := map[string]string{"tag": opts.MetricsTag}
+	refreshCtx, stopRefresh := context.WithCancel(context.Background())
 	p := &Cache{
 		args:        args,
 		logger:      logger,
 		backend:     backend,
-		closeNotify: make(chan struct{}),
+		refreshCtx:  refreshCtx,
+		stopRefresh: stopRefresh,
 
 		queryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "query_total",
@@ -165,6 +168,12 @@ func NewCache(args *Args, opts Opts) *Cache {
 			Help:        "The total number of queries that hit the expired cache",
 			ConstLabels: lb,
 		}),
+		freshHitTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "fresh_hit_total", Help: "Queries served from unexpired entries", ConstLabels: lb,
+		}),
+		refreshTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "refresh_total", Help: "Background refresh attempts by trigger and result", ConstLabels: lb,
+		}, []string{"trigger", "result"}),
 		size: prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name:        "size_current",
 			Help:        "Current cache size in records",
@@ -183,7 +192,7 @@ func NewCache(args *Args, opts Opts) *Cache {
 }
 
 func (c *Cache) RegMetricsTo(r prometheus.Registerer) error {
-	for _, collector := range [...]prometheus.Collector{c.queryTotal, c.hitTotal, c.lazyHitTotal, c.size} {
+	for _, collector := range [...]prometheus.Collector{c.queryTotal, c.hitTotal, c.lazyHitTotal, c.freshHitTotal, c.refreshTotal, c.size} {
 		if err := r.Register(collector); err != nil {
 			return err
 		}
@@ -200,7 +209,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		return next.ExecNext(ctx, qCtx)
 	}
 
-	cachedResp, lazyHit := getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
+	cachedResp, lazyHit, refresh := getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
 	if cachedResp == nil {
 		// Wait for the first lookup, but always run each caller's own chain.
 		done := make(chan struct{})
@@ -222,13 +231,19 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 			}()
 		}
 		// A lookup may have completed between the initial miss and LoadOrStore.
-		cachedResp, lazyHit = getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
+		cachedResp, lazyHit, refresh = getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
 	}
-	if lazyHit {
-		c.lazyHitTotal.Inc()
-		c.doLazyUpdate(msgKey, qCtx, next)
-	}
-	if cachedResp != nil { // cache hit
+	if cachedResp != nil {
+		trigger := "prefetch"
+		if lazyHit {
+			c.lazyHitTotal.Inc()
+			trigger = "lazy"
+		} else {
+			c.freshHitTotal.Inc()
+		}
+		if refresh != nil && refresh.refreshing.CompareAndSwap(false, true) {
+			go c.refresh(key(msgKey), refresh, qCtx.Copy(), next, trigger)
+		}
 		c.hitTotal.Inc()
 		cachedResp.Id = q.Id // change msg id
 		if len(cachedResp.Question) == 1 {
@@ -246,39 +261,44 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	return err
 }
 
-// doLazyUpdate starts a new goroutine to execute next node and update the cache in the background.
-// It has an inner singleflight.Group to de-duplicate same msgKey.
-func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next sequence.ChainWalker) {
-	qCtxCopy := qCtx.Copy()
-	lazyUpdateFunc := func() (any, error) {
-		defer c.lazyUpdateSF.Forget(msgKey)
-		qCtx := qCtxCopy
-
-		c.logger.Debug("start lazy cache update", qCtx.InfoField())
-		ctx, cancel := context.WithTimeout(context.Background(), defaultLazyUpdateTimeout)
-		defer cancel()
-
-		err := next.ExecNext(ctx, qCtx)
-		if err != nil {
-			c.logger.Warn("failed to update lazy cache", qCtx.InfoField(), zap.Error(err))
+// A refresh owns a copy of the query. Each retry starts with an untouched chain.
+func (c *Cache) refresh(k key, old *item, q *query_context.Context, next sequence.ChainWalker, trigger string) {
+	defer old.refreshing.Store(false)
+	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 400 * time.Millisecond} {
+		if delay > 0 {
+			select {
+			case <-c.refreshCtx.Done():
+				return
+			case <-time.After(delay):
+			}
 		}
-
-		if r := qCtx.R(); r != nil && saveRespToCache(msgKey, r, c.backend, c.args.LazyCacheTTL) {
+		if current, _, _ := c.backend.Get(k); current != old || c.refreshCtx.Err() != nil {
+			return
+		}
+		qc := q.Copy()
+		qc.SetResponse(nil)
+		ctx, cancel := context.WithTimeout(c.refreshCtx, defaultLazyUpdateTimeout)
+		err := next.ExecNext(ctx, qc)
+		cancel()
+		if current, _, _ := c.backend.Get(k); current != old || c.refreshCtx.Err() != nil {
+			return
+		}
+		r := qc.R()
+		if err == nil && r != nil && r.Rcode != dns.RcodeServerFailure && saveRespToCache(string(k), r, c.backend, c.args.LazyCacheTTL) {
 			c.updatedKey.Add(1)
+			c.refreshTotal.WithLabelValues(trigger, "success").Inc()
+			return
 		}
-		c.logger.Debug("lazy cache updated", qCtx.InfoField())
-		return nil, nil
+		c.refreshTotal.WithLabelValues(trigger, "failure").Inc()
 	}
-	c.lazyUpdateSF.DoChan(msgKey, lazyUpdateFunc) // DoChan won't block this goroutine
+	c.logger.Warn("cache refresh failed after three attempts", q.InfoField())
 }
 
 func (c *Cache) Close() error {
+	c.stopRefresh()
 	if err := c.dumpCache(); err != nil {
 		c.logger.Error("failed to dump cache", zap.Error(err))
 	}
-	c.closeOnce.Do(func() {
-		close(c.closeNotify)
-	})
 	return c.backend.Close()
 }
 
@@ -320,7 +340,7 @@ func (c *Cache) startDumpLoop() {
 				if err := c.dumpCache(); err != nil {
 					c.logger.Error("dump cache", zap.Error(err))
 				}
-			case <-c.closeNotify:
+			case <-c.refreshCtx.Done():
 				return
 			}
 		}
@@ -408,7 +428,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 			return fmt.Errorf("failed to pack msg, %w", err)
 		}
 		e := &CachedEntry{
-			Key:                 string(k),
+			Key:                 []byte(k),
 			CacheExpirationTime: cacheExpirationTime.Unix(),
 			MsgExpirationTime:   v.expirationTime.Unix(),
 			MsgStoredTime:       v.storedTime.Unix(),
@@ -442,8 +462,10 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 	if err != nil {
 		return en, fmt.Errorf("failed to read gzip header, %w", err)
 	}
-	if gr.Name != dumpHeader {
-		return en, fmt.Errorf("invalid or old cache dump, header is %s, want %s", gr.Name, dumpHeader)
+	defer gr.Close()
+	const v2 = "mosdns_cache_v2"
+	if gr.Name != dumpHeader && gr.Name != v2 {
+		return en, fmt.Errorf("unsupported cache dump header %q", gr.Name)
 	}
 
 	var errReadHeaderEOF = errors.New("")
@@ -474,7 +496,6 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 			return fmt.Errorf("failed to decode block data, %w", err)
 		}
 
-		en += len(block.GetEntries())
 		for _, entry := range block.GetEntries() {
 			cacheExpTime := time.Unix(entry.GetCacheExpirationTime(), 0)
 			msgExpTime := time.Unix(entry.GetMsgExpirationTime(), 0)
@@ -484,12 +505,36 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 				return fmt.Errorf("failed to decode dns msg, %w", err)
 			}
 
+			raw := entry.GetKey()
+			k := key(raw)
+			// 5.3.3 and early v1 used a binary key with only the low byte of
+			// QTYPE. Recover the full question and RD from the stored response.
+			if gr.Name == v2 || (len(raw) >= 4 && raw[1] == 0) {
+				if len(raw) < 4 || len(resp.Question) != 1 || raw[0]&^7 != 0 || raw[2] != byte(resp.Question[0].Qtype) || int(raw[3]) != len(raw)-4 {
+					continue
+				}
+				q := &dns.Msg{Question: resp.Question}
+				q.RecursionDesired = resp.RecursionDesired
+				q.AuthenticatedData = raw[0]&1 != 0
+				q.CheckingDisabled = raw[0]&2 != 0
+				if raw[0]&4 != 0 {
+					q.SetEdns0(1232, true)
+				}
+				k = key(getMsgKey(q))
+			}
+			if entry.GetMsgStoredTime() == 0 {
+				// Older writers omitted the insertion time.
+				storedTime = msgExpTime.Add(-time.Duration(dnsutils.GetMinimalTTL(resp)) * time.Second)
+			}
 			i := &item{
 				resp:           resp,
 				storedTime:     storedTime,
 				expirationTime: msgExpTime,
 			}
-			c.backend.Store(key(entry.GetKey()), i, cacheExpTime)
+			if cacheExpTime.After(time.Now()) {
+				c.backend.StoreWithFreshUntil(k, i, msgExpTime, cacheExpTime)
+				en++
+			}
 		}
 		return nil
 	}
@@ -507,5 +552,5 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 	if err != nil {
 		return en, err
 	}
-	return en, gr.Close()
+	return en, nil
 }

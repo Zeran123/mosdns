@@ -22,84 +22,36 @@ package h3roundtripper
 import (
 	"context"
 	"crypto/tls"
-	"github.com/lucas-clemente/quic-go"
-	"github.com/lucas-clemente/quic-go/http3"
-	"go.uber.org/zap"
-	"net/http"
-	"sync"
+	"errors"
+	"net"
 	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
-const (
-	retryThreshold = time.Millisecond * 50
-)
-
-var (
-	nopLogger = zap.NewNop()
-)
-
-// H3RTHelper is a helper of original http3.RoundTripper.
-// This is a workaround of
-// https://github.com/lucas-clemente/quic-go/issues/765
-type H3RTHelper struct {
-	Logger     *zap.Logger
-	TLSConfig  *tls.Config
-	QUICConfig *quic.Config
-	DialFunc   func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (quic.EarlyConnection, error)
-
-	m  sync.Mutex
-	rt *http3.RoundTripper
+// Transport owns the HTTP/3 client, QUIC transport and its explicitly bound socket.
+type Transport struct {
+	*http3.Transport
+	quic *quic.Transport
 }
 
-func (h *H3RTHelper) logger() *zap.Logger {
-	if h.Logger == nil {
-		return nopLogger
+func New(conn net.PacketConn, addr string, tlsConfig *tls.Config, idle time.Duration) *Transport {
+	qt := &quic.Transport{Conn: conn}
+	rt := &http3.Transport{
+		TLSClientConfig: tlsConfig,
+		QUICConfig:      &quic.Config{MaxIdleTimeout: idle, TokenStore: quic.NewLRUTokenStore(4, 8)},
+		Dial: func(ctx context.Context, _ string, cfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
+			dest, err := net.ResolveUDPAddr("udp", addr)
+			if err != nil {
+				return nil, err
+			}
+			return qt.DialEarly(ctx, dest, cfg, qcfg)
+		},
 	}
-	return h.Logger
+	return &Transport{Transport: rt, quic: qt}
 }
 
-func (h *H3RTHelper) getRT() *http3.RoundTripper {
-	h.m.Lock()
-	defer h.m.Unlock()
-	if h.rt == nil {
-		h.rt = &http3.RoundTripper{
-			Dial:            h.DialFunc,
-			TLSClientConfig: h.TLSConfig,
-			QuicConfig:      h.QUICConfig,
-		}
-	}
-	return h.rt
-}
-
-func (h *H3RTHelper) markAsDead(rt *http3.RoundTripper, err error) {
-	h.m.Lock()
-	ok := h.rt == rt
-	if ok {
-		h.rt = nil
-	}
-	h.m.Unlock()
-	if ok {
-		_ = rt.Close()
-		h.logger().Debug("quic round trip closed", zap.Error(err))
-	}
-}
-
-func (h *H3RTHelper) RoundTrip(request *http.Request) (*http.Response, error) {
-	start := time.Now()
-	resp, err := h.roundTrip(request)
-	if err != nil {
-		if time.Since(start) < retryThreshold {
-			return h.roundTrip(request)
-		}
-	}
-	return resp, err
-}
-
-func (h *H3RTHelper) roundTrip(request *http.Request) (*http.Response, error) {
-	rt := h.getRT()
-	resp, err := rt.RoundTrip(request)
-	if err != nil {
-		h.markAsDead(rt, err)
-	}
-	return resp, err
+func (t *Transport) Close() error {
+	return errors.Join(t.Transport.Close(), t.quic.Close(), t.quic.Conn.Close())
 }
