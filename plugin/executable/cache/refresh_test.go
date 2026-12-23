@@ -80,7 +80,7 @@ func TestEvictStaleBeforeFresh(t *testing.T) {
 		k := getMsgKey(q)
 		r := new(dns.Msg).SetReply(q)
 		r.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: 1, Ttl: 60}}}
-		saveRespToCache(k, r, c.backend, 600)
+		c.save(k, r)
 		if i == 1 {
 			v, _, _ := c.backend.Get(key(k))
 			v.expirationTime = time.Now().Add(-time.Second)

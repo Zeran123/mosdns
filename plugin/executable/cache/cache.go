@@ -29,6 +29,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/go-chi/chi/v5"
@@ -38,6 +39,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"strconv"
@@ -67,14 +69,24 @@ const (
 
 var _ sequence.RecursiveExecutable = (*Cache)(nil)
 
+// Shared across cache instances. Acquire before copying the query or starting a worker.
+var refreshSlots = make(chan struct{}, 16)
+
 type Args struct {
-	Size         int    `yaml:"size"`
-	LazyCacheTTL int    `yaml:"lazy_cache_ttl"`
-	DumpFile     string `yaml:"dump_file"`
-	DumpInterval int    `yaml:"dump_interval"`
+	PrefetchInterval int    `yaml:"prefetch_interval"`
+	PrefetchTopN     int    `yaml:"prefetch_top_n"`
+	StaleGrace       int    `yaml:"stale_grace"`
+	Size             int    `yaml:"size"`
+	LazyCacheTTL     int    `yaml:"lazy_cache_ttl"`
+	DumpFile         string `yaml:"dump_file"`
+	DumpInterval     int    `yaml:"dump_interval"`
 }
 
 func (a *Args) init() {
+	utils.SetDefaultUnsignNum(&a.PrefetchTopN, 16)
+	if a.LazyCacheTTL > 0 {
+		utils.SetDefaultNum(&a.StaleGrace, 300)
+	}
 	utils.SetDefaultUnsignNum(&a.Size, 1024)
 	utils.SetDefaultUnsignNum(&a.DumpInterval, 600)
 }
@@ -85,6 +97,7 @@ type pendingQuery struct {
 }
 
 type Cache struct {
+	hot  hotSet
 	args *Args
 
 	logger      *zap.Logger
@@ -186,6 +199,10 @@ func NewCache(args *Args, opts Opts) *Cache {
 	if err := p.loadDump(); err != nil {
 		p.logger.Error("failed to load cache dump", zap.Error(err))
 	}
+	if args.PrefetchInterval > 0 {
+		p.hot.entries = make(map[key]*hotQuery)
+		go p.prefetchLoop()
+	}
 	p.startDumpLoop()
 
 	return p
@@ -234,15 +251,21 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		cachedResp, lazyHit, refresh = getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
 	}
 	if cachedResp != nil {
-		trigger := "prefetch"
 		if lazyHit {
 			c.lazyHitTotal.Inc()
-			trigger = "lazy"
+			c.schedule(key(msgKey), refresh, qCtx, next, "lazy")
 		} else {
 			c.freshHitTotal.Inc()
-		}
-		if refresh != nil && refresh.refreshing.CompareAndSwap(false, true) {
-			go c.refresh(key(msgKey), refresh, qCtx.Copy(), next, trigger)
+			if len(cachedResp.Answer) > 0 && (c.args.LazyCacheTTL > 0 || c.args.PrefetchInterval > 0) {
+				if hits := refresh.hits.Add(1); hits >= 3 {
+					if c.args.PrefetchInterval > 0 {
+						c.trackHot(key(msgKey), hits, qCtx, next)
+					}
+					if c.args.LazyCacheTTL > 0 && time.Until(refresh.expirationTime) <= min(refresh.expirationTime.Sub(refresh.storedTime)/10, 30*time.Second) {
+						c.schedule(key(msgKey), refresh, qCtx, next, "prefetch")
+					}
+				}
+			}
 		}
 		c.hitTotal.Inc()
 		cachedResp.Id = q.Id // change msg id
@@ -255,17 +278,45 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 
 	err := next.ExecNext(ctx, qCtx)
 
-	if r := qCtx.R(); r != nil && r != cachedResp && saveRespToCache(msgKey, r, c.backend, c.args.LazyCacheTTL) {
+	r := qCtx.R()
+	if cachedResp == nil && c.args.StaleGrace > 0 && (err != nil || r != nil && r.Rcode == dns.RcodeServerFailure) {
+		if v, expires, ok := c.backend.Get(key(msgKey)); ok && !v.staleUntil.IsZero() && !time.Now().Before(v.staleUntil) {
+			stale := v.resp.Copy()
+			stale.Id = q.Id
+			stale.Question = append([]dns.Question(nil), q.Question...)
+			dnsutils.SetTTL(stale, min(uint32(expiredMsgTtl), uint32(max(0, time.Until(expires)/time.Second))))
+			qCtx.SetResponse(stale)
+			c.hitTotal.Inc()
+			c.lazyHitTotal.Inc()
+			return nil
+		}
+	}
+	if err == nil && r != nil && r != cachedResp && c.save(msgKey, r) {
 		c.updatedKey.Add(1)
 	}
 	return err
 }
 
+func (c *Cache) schedule(k key, old *item, q *query_context.Context, next sequence.ChainWalker, trigger string) {
+	if time.Now().UnixNano() < old.retryAfter.Load() || !old.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	select {
+	case refreshSlots <- struct{}{}:
+		go c.refresh(k, old, q.Copy(), next, trigger)
+	default:
+		old.refreshing.Store(false)
+		c.refreshTotal.WithLabelValues(trigger, "skipped").Inc()
+	}
+}
+
 // A refresh owns a copy of the query. Each retry starts with an untouched chain.
 func (c *Cache) refresh(k key, old *item, q *query_context.Context, next sequence.ChainWalker, trigger string) {
-	defer old.refreshing.Store(false)
-	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 400 * time.Millisecond} {
-		if delay > 0 {
+	defer func() { old.refreshing.Store(false); <-refreshSlots }()
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			base := time.Duration(1<<attempt) * 100 * time.Millisecond
+			delay := base/2 + rand.N(base)
 			select {
 			case <-c.refreshCtx.Done():
 				return
@@ -284,13 +335,18 @@ func (c *Cache) refresh(k key, old *item, q *query_context.Context, next sequenc
 			return
 		}
 		r := qc.R()
-		if err == nil && r != nil && r.Rcode != dns.RcodeServerFailure && saveRespToCache(string(k), r, c.backend, c.args.LazyCacheTTL) {
+		if err == nil && r != nil && r.Rcode != dns.RcodeServerFailure && c.save(string(k), r) {
 			c.updatedKey.Add(1)
 			c.refreshTotal.WithLabelValues(trigger, "success").Inc()
 			return
 		}
 		c.refreshTotal.WithLabelValues(trigger, "failure").Inc()
+		if errors.Is(err, upstream.ErrUnavailable) {
+			old.retryAfter.Store(time.Now().Add(2*time.Second + rand.N(3*time.Second)).UnixNano())
+			return
+		}
 	}
+	old.retryAfter.Store(time.Now().Add(time.Second + rand.N(time.Second)).UnixNano())
 	c.logger.Warn("cache refresh failed after three attempts", q.InfoField())
 }
 
@@ -420,6 +476,9 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 
 	now := time.Now()
 	rangeFunc := func(k key, v *item, cacheExpirationTime time.Time) error {
+		if !v.staleUntil.IsZero() {
+			cacheExpirationTime = v.staleUntil
+		}
 		if cacheExpirationTime.Before(now) {
 			return nil
 		}
@@ -532,7 +591,7 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 				expirationTime: msgExpTime,
 			}
 			if cacheExpTime.After(time.Now()) {
-				c.backend.StoreWithFreshUntil(k, i, msgExpTime, cacheExpTime)
+				c.store(k, i, cacheExpTime)
 				en++
 			}
 		}
