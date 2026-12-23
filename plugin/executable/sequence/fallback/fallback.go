@@ -26,6 +26,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -101,16 +102,20 @@ func (f *fallback) Exec(ctx context.Context, qCtx *query_context.Context, _ sequ
 }
 
 func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) (err error) {
-	respChan := make(chan *dns.Msg, 2) // resp could be nil.
-	primFailed := make(chan struct{})  // will be closed if primary returns an error.
+	ctx, cancel := context.WithTimeout(ctx, defaultParallelTimeout)
+	defer cancel()
+	type result struct {
+		reply *dns.Msg
+		err   error
+	}
+	respChan := make(chan result, 2)
+	primFailed := make(chan struct{}) // will be closed if primary returns an error.
 	primDone := make(chan struct{})
 
 	// primary goroutine.
 	qCtxP := qCtx.Copy()
 	go func() {
 		qCtx := qCtxP
-		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
-		defer cancel()
 		err := f.primary.Exec(ctx, qCtx)
 		if err != nil {
 			f.logger.Warn("primary error", qCtx.InfoField(), zap.Error(err))
@@ -123,7 +128,7 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		} else {
 			close(primDone)
 		}
-		respChan <- r
+		respChan <- result{r, err}
 	}()
 
 	// Secondary goroutine.
@@ -133,6 +138,8 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		defer pool.ReleaseTimer(timer)
 		if !f.alwaysStandby { // not always standby, wait here.
 			select {
+			case <-ctx.Done():
+				return
 			case <-primDone: // primary is done, no need to exec this.
 				return
 			case <-primFailed: // primary failed
@@ -141,8 +148,6 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		}
 
 		qCtx := qCtxS
-		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
-		defer cancel()
 		err := f.secondary.Exec(ctx, qCtx)
 		if err != nil {
 			f.logger.Warn("secondary error", qCtx.InfoField(), zap.Error(err))
@@ -162,30 +167,28 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 			case <-timer.C: // or timed out.
 			}
 		}
-		respChan <- r
+		respChan <- result{r, err}
 	}()
 
+	unavailable := 0
 	for i := 0; i < 2; i++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case r := <-respChan:
-			if r == nil { // One of goroutines finished but failed.
+		case res := <-respChan:
+			if errors.Is(res.err, upstream.ErrUnavailable) {
+				unavailable++
+			}
+			if res.reply == nil { // One of goroutines finished but failed.
 				continue
 			}
-			qCtx.SetResponse(r)
+			qCtx.SetResponse(res.reply)
 			return nil
 		}
 	}
 
-	// All goroutines finished but failed.
-	return errors.New("no valid response from both primary and secondary")
-}
-
-func makeDdlCtx(ctx context.Context, timeout time.Duration) (context.Context, func()) {
-	ddl, ok := ctx.Deadline()
-	if !ok {
-		ddl = time.Now().Add(timeout)
+	if unavailable == 2 {
+		return upstream.ErrUnavailable
 	}
-	return context.WithDeadline(context.Background(), ddl)
+	return errors.New("no valid response from both primary and secondary")
 }

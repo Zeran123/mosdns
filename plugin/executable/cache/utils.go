@@ -141,6 +141,8 @@ func getMsgKey(q *dns.Msg) string {
 }
 
 type item struct {
+	staleUntil     time.Time
+	retryAfter     atomic.Int64
 	hits           atomic.Uint32
 	refreshing     atomic.Bool
 	resp           *dns.Msg
@@ -224,7 +226,7 @@ func min[T constraints.Ordered](a, b T) T {
 // getRespFromCache returns the cached response from cache.
 // The ttl of returned msg will be changed properly.
 // Returned bool indicates whether this response is hit by lazy cache.
-// The last value is the entry to refresh, or nil.
+// The last value is the matched entry, or nil for a miss.
 // Note: Caller SHOULD change the msg id because it's not same as query's.
 func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCacheEnabled bool, lazyTtl int) (*dns.Msg, bool, *item) {
 	// Lookup cache
@@ -238,17 +240,12 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 		if now.Before(v.expirationTime) {
 			r := v.resp.Copy()
 			dnsutils.SubtractTTL(r, uint32(now.Sub(v.storedTime).Seconds()))
-			// Prefetch positive answers on their third or later hit in the last 10% of life.
-			if lazyCacheEnabled && len(r.Answer) > 0 && v.hits.Add(1) >= 3 &&
-				v.expirationTime.Sub(now) <= min(v.expirationTime.Sub(v.storedTime)/10, 30*time.Second) {
-				return r, false, v
-			}
-			return r, false, nil
+			return r, false, v
 		}
 
 		// Msg expired but cache isn't. This is a lazy cache enabled entry.
 		// If lazy cache is enabled, return the response.
-		if lazyCacheEnabled {
+		if lazyCacheEnabled && (v.staleUntil.IsZero() || now.Before(v.staleUntil)) {
 			r := v.resp.Copy()
 			dnsutils.SetTTL(r, uint32(lazyTtl))
 			return r, true, v
@@ -259,10 +256,9 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 	return nil, false, nil
 }
 
-// saveRespToCache saves r to cache backend. It returns false if r
-// should not be cached and was skipped.
-func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item], lazyCacheTtl int) bool {
-	if r.Truncated != false {
+// save returns true when the response was cached.
+func (c *Cache) save(msgKey string, r *dns.Msg) bool {
+	if r.Truncated {
 		return false
 	}
 
@@ -285,7 +281,7 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 			msgTtl = time.Duration(minTTL) * time.Second
 			// Lazy caching may extend retention, never shorten a fresh answer.
 			cacheTtl = msgTtl
-			if lazy := time.Duration(lazyCacheTtl) * time.Second; lazy > msgTtl {
+			if lazy := time.Duration(c.args.LazyCacheTTL) * time.Second; lazy > msgTtl {
 				cacheTtl = lazy
 			}
 		}
@@ -300,6 +296,16 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 		storedTime:     now,
 		expirationTime: now.Add(msgTtl),
 	}
-	backend.StoreWithFreshUntil(key(msgKey), v, v.expirationTime, now.Add(cacheTtl))
+	c.store(key(msgKey), v, now.Add(cacheTtl))
 	return true
+}
+
+// Keep the original deadline for normal lazy hits and on-disk dumps.
+// Only positive answers may be kept longer for use on upstream failure.
+func (c *Cache) store(k key, v *item, until time.Time) {
+	if c.args.LazyCacheTTL > 0 && c.args.StaleGrace > 0 && v.resp.Rcode == dns.RcodeSuccess && len(v.resp.Answer) > 0 {
+		v.staleUntil = until
+		until = until.Add(time.Duration(c.args.StaleGrace) * time.Second)
+	}
+	c.backend.StoreWithFreshUntil(k, v, v.expirationTime, until)
 }

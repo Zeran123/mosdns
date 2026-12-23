@@ -20,10 +20,10 @@
 package upstream
 
 import (
-	"context"
 	"fmt"
 	"golang.org/x/net/proxy"
 	"net"
+	"sync"
 )
 
 type socketOpts struct {
@@ -31,14 +31,31 @@ type socketOpts struct {
 	bind_to_device string
 }
 
-func dialTCP(ctx context.Context, addr, socks5 string, dialer *net.Dialer) (net.Conn, error) {
-	if len(socks5) > 0 {
-		socks5Dialer, err := proxy.SOCKS5("tcp", socks5, nil, dialer)
-		if err != nil {
-			return nil, fmt.Errorf("failed to init socks5 dialer: %w", err)
-		}
-		return socks5Dialer.(proxy.ContextDialer).DialContext(ctx, "tcp", addr)
-	}
+// DialerPool shares SOCKS dialers within a forward plugin, never across routes.
+type DialerPool struct{ dialers sync.Map }
 
-	return dialer.DialContext(ctx, "tcp", addr)
+type proxyRoute struct {
+	address, bootstrap, device string
+	mark                       int
+}
+
+func (o Opt) tcpDialer(d *net.Dialer) (proxy.ContextDialer, error) {
+	if o.Socks5 == "" {
+		return d, nil
+	}
+	route := proxyRoute{o.Socks5, o.Bootstrap, o.BindToDevice, o.SoMark}
+	if o.Dialers != nil {
+		if cached, ok := o.Dialers.dialers.Load(route); ok {
+			return cached.(proxy.ContextDialer), nil
+		}
+	}
+	socks, err := proxy.SOCKS5("tcp", o.Socks5, nil, d)
+	if err != nil {
+		return nil, fmt.Errorf("init socks5 dialer: %w", err)
+	}
+	if o.Dialers != nil {
+		cached, _ := o.Dialers.dialers.LoadOrStore(route, socks)
+		return cached.(proxy.ContextDialer), nil
+	}
+	return socks.(proxy.ContextDialer), nil
 }

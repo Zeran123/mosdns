@@ -30,6 +30,7 @@ import (
 )
 
 type upstreamWrapper struct {
+	health          health
 	u               upstream.Upstream
 	cfg             UpstreamConfig
 	queryTotal      prometheus.Counter
@@ -54,7 +55,12 @@ func (uw *upstreamWrapper) OnEvent(typ upstream.Event) {
 // Note: upstreamWrapper.u still needs to be set.
 func newWrapper(cfg UpstreamConfig, pluginTag string) *upstreamWrapper {
 	lb := map[string]string{"upstream": cfg.Tag, "tag": pluginTag}
+	healthy := prometheus.NewGauge(prometheus.GaugeOpts{Name: "healthy", Help: "Whether this upstream accepts queries", ConstLabels: lb})
+	healthy.Set(1)
 	return &upstreamWrapper{
+		health: health{wake: make(chan struct{}, 1), healthy: healthy,
+			skipped: prometheus.NewCounter(prometheus.CounterOpts{Name: "skipped_total", Help: "Queries skipped during overload or outage", ConstLabels: lb}),
+			probes:  prometheus.NewCounter(prometheus.CounterOpts{Name: "probe_total", Help: "Preconnect and recovery attempts", ConstLabels: lb})},
 		cfg: cfg,
 		queryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "query_total",
@@ -93,6 +99,7 @@ func newWrapper(cfg UpstreamConfig, pluginTag string) *upstreamWrapper {
 
 func (uw *upstreamWrapper) registerMetricsTo(r prometheus.Registerer) error {
 	for _, collector := range [...]prometheus.Collector{
+		uw.health.healthy, uw.health.skipped, uw.health.probes,
 		uw.queryTotal,
 		uw.errTotal,
 		uw.thread,
@@ -123,6 +130,7 @@ func (uw *upstreamWrapper) ExchangeContext(ctx context.Context, m *dns.Msg) (*dn
 	uw.thread.Inc()
 	r, err := uw.u.ExchangeContext(ctx, m)
 	uw.thread.Dec()
+	uw.finish(err == nil && r != nil && r.Rcode != dns.RcodeServerFailure, ctx.Err())
 
 	if err != nil {
 		if ctx.Err() != context.Canceled {

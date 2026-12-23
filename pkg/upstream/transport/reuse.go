@@ -75,6 +75,7 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m *dns.Msg) (*
 func (t *ReuseConnTransport) getReusableConn() (*dnsConn, bool, error) {
 	t.m.Lock()
 	if t.closed {
+		t.m.Unlock()
 		return nil, false, errClosedTransport
 	}
 	for {
