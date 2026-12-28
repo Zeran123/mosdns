@@ -122,7 +122,7 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		}
 
 		r := qCtx.R()
-		if err != nil || r == nil || r.Rcode != dns.RcodeSuccess { // No valid resp from primary.
+		if err != nil || r == nil {
 			close(primFailed)
 			r = nil
 		} else {
@@ -154,7 +154,7 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		}
 
 		r := qCtx.R()
-		if err != nil || r == nil || r.Rcode != dns.RcodeSuccess { // No valid resp from primary.
+		if err != nil || r == nil {
 			r = nil
 		}
 
