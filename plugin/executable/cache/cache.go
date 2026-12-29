@@ -251,19 +251,17 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		cachedResp, lazyHit, refresh = getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
 	}
 	if cachedResp != nil {
+		if c.args.PrefetchInterval > 0 && len(cachedResp.Answer) > 0 {
+			c.trackHot(key(msgKey), refresh, qCtx, next)
+		}
 		if lazyHit {
 			c.lazyHitTotal.Inc()
 			c.schedule(key(msgKey), refresh, qCtx, next, "lazy")
 		} else {
 			c.freshHitTotal.Inc()
-			if len(cachedResp.Answer) > 0 && (c.args.LazyCacheTTL > 0 || c.args.PrefetchInterval > 0) {
-				if hits := refresh.hits.Add(1); hits >= 3 {
-					if c.args.PrefetchInterval > 0 {
-						c.trackHot(key(msgKey), hits, qCtx, next)
-					}
-					if c.args.LazyCacheTTL > 0 && time.Until(refresh.expirationTime) <= min(refresh.expirationTime.Sub(refresh.storedTime)/10, 30*time.Second) {
-						c.schedule(key(msgKey), refresh, qCtx, next, "prefetch")
-					}
+			if c.args.LazyCacheTTL > 0 && len(cachedResp.Answer) > 0 && refresh.freshHits.Add(1) >= 3 {
+				if time.Until(refresh.expirationTime) <= min(refresh.expirationTime.Sub(refresh.storedTime)/10, 30*time.Second) {
+					c.schedule(key(msgKey), refresh, qCtx, next, "prefetch")
 				}
 			}
 		}
@@ -335,7 +333,7 @@ func (c *Cache) refresh(k key, old *item, q *query_context.Context, next sequenc
 			return
 		}
 		r := qc.R()
-		if err == nil && r != nil && r.Rcode != dns.RcodeServerFailure && c.save(string(k), r) {
+		if err == nil && r != nil && r.Rcode != dns.RcodeServerFailure && c.saveWithHistory(string(k), r, old) {
 			c.updatedKey.Add(1)
 			c.refreshTotal.WithLabelValues(trigger, "success").Inc()
 			return

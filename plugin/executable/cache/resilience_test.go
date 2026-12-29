@@ -10,6 +10,8 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGraceOnlyOnFailure(t *testing.T) {
@@ -128,4 +130,35 @@ func TestTimerPrefetchOnlyHot(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no refresh without client traffic")
 	}
+}
+
+func TestTimerPrefetchAfterLazyHits(t *testing.T) {
+	c := NewCache(&Args{LazyCacheTTL: 60, PrefetchInterval: 3}, Opts{})
+	defer c.Close()
+	q := new(dns.Msg).SetQuestion("lazy.test.", dns.TypeA)
+	k := key(getMsgKey(q))
+	reply := new(dns.Msg).SetReply(q)
+	reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "lazy.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1}}}
+	now := time.Now()
+	c.store(k, &item{resp: reply, storedTime: now.Add(-2 * time.Second), expirationTime: now.Add(-time.Second)}, now.Add(time.Minute))
+	next := sequence.NewChainWalker([]*sequence.ChainNode{{E: sequence.ExecutableFunc(func(_ context.Context, qc *query_context.Context) error {
+		if qc.R() == nil {
+			qc.SetResponse(reply.Copy())
+		}
+		return nil
+	})}}, nil)
+	lazy := c.refreshTotal.WithLabelValues("lazy", "success")
+	scheduled := c.refreshTotal.WithLabelValues("scheduled", "success")
+	for i := 1; i <= 3; i++ {
+		// Each lazy refresh replaces the entry. Query only after its new TTL expires.
+		v, _, ok := c.backend.Get(k)
+		require.True(t, ok)
+		time.Sleep(time.Until(v.expirationTime))
+		require.Zero(t, testutil.ToFloat64(scheduled))
+		require.NoError(t, c.Exec(t.Context(), query_context.NewContext(q.Copy()), next))
+		require.Eventually(t, func() bool { return testutil.ToFloat64(lazy) == float64(i) }, time.Second, 10*time.Millisecond)
+	}
+	require.Zero(t, testutil.ToFloat64(c.freshHitTotal))
+	require.Equal(t, 3.0, testutil.ToFloat64(c.lazyHitTotal))
+	require.Eventually(t, func() bool { return testutil.ToFloat64(scheduled) > 0 }, 4*time.Second, 10*time.Millisecond)
 }
