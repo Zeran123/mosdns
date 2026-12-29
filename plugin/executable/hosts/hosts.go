@@ -30,6 +30,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
 	"os"
+	"sync/atomic"
 )
 
 const PluginType = "hosts"
@@ -46,42 +47,53 @@ type Args struct {
 }
 
 type Hosts struct {
-	h *hosts.Hosts
+	h atomic.Pointer[hosts.Hosts]
 }
 
-func Init(_ *coremain.BP, args any) (any, error) {
-	return NewHosts(args.(*Args))
+func Init(bp *coremain.BP, args any) (any, error) {
+	return newHosts(bp, args.(*Args))
 }
 
 func NewHosts(args *Args) (*Hosts, error) {
+	return newHosts(nil, args)
+}
+
+func newHosts(bp *coremain.BP, args *Args) (*Hosts, error) {
+	p := new(Hosts)
+	err := coremain.LoadRules(bp, args.Files, &p.h, args.build)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (args *Args) build() (*hosts.Hosts, int, error) {
 	m := domain.NewMixMatcher[*hosts.IPs]()
 	m.SetDefaultMatcher(domain.MatcherFull)
 	for i, entry := range args.Entries {
 		if err := domain.Load[*hosts.IPs](m, entry, hosts.ParseIPs); err != nil {
-			return nil, fmt.Errorf("failed to load entry #%d %s, %w", i, entry, err)
+			return nil, 0, fmt.Errorf("failed to load entry #%d %s, %w", i, entry, err)
 		}
 	}
 	for i, file := range args.Files {
 		b, err := os.ReadFile(file)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read file #%d %s, %w", i, file, err)
+			return nil, 0, fmt.Errorf("failed to read file #%d %s, %w", i, file, err)
 		}
 		if err := domain.LoadFromTextReader[*hosts.IPs](m, bytes.NewReader(b), hosts.ParseIPs); err != nil {
-			return nil, fmt.Errorf("failed to load file #%d %s, %w", i, file, err)
+			return nil, 0, fmt.Errorf("failed to load file #%d %s, %w", i, file, err)
 		}
 	}
 
-	return &Hosts{
-		h: hosts.NewHosts(m),
-	}, nil
+	return hosts.NewHosts(m), m.Len(), nil
 }
 
 func (h *Hosts) Response(q *dns.Msg) *dns.Msg {
-	return h.h.LookupMsg(q)
+	return h.h.Load().LookupMsg(q)
 }
 
 func (h *Hosts) Exec(_ context.Context, qCtx *query_context.Context) error {
-	r := h.h.LookupMsg(qCtx.Q())
+	r := h.Response(qCtx.Q())
 	if r != nil {
 		qCtx.SetResponse(r)
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
 	"os"
+	"sync/atomic"
 )
 
 const PluginType = "domain_set"
@@ -51,32 +52,41 @@ type Args struct {
 var _ data_provider.DomainMatcherProvider = (*DomainSet)(nil)
 
 type DomainSet struct {
-	mg []domain.Matcher[struct{}]
+	local atomic.Pointer[domain.MixMatcher[struct{}]]
+	sets  MatcherGroup
 }
 
 func (d *DomainSet) GetDomainMatcher() domain.Matcher[struct{}] {
-	return MatcherGroup(d.mg)
+	return d
+}
+
+func (d *DomainSet) Match(s string) (struct{}, bool) {
+	if _, ok := d.local.Load().Match(s); ok {
+		return struct{}{}, true
+	}
+	return d.sets.Match(s)
 }
 
 // NewDomainSet inits a DomainSet from given args.
 func NewDomainSet(bp *coremain.BP, args *Args) (*DomainSet, error) {
 	ds := &DomainSet{}
-
-	m := domain.NewDomainMixMatcher()
-	if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {
+	err := coremain.LoadRules(bp, args.Files, &ds.local, func() (*domain.MixMatcher[struct{}], int, error) {
+		m := domain.NewDomainMixMatcher()
+		if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {
+			return nil, 0, err
+		}
+		return m, m.Len(), nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	if m.Len() > 0 {
-		ds.mg = append(ds.mg, m)
-	}
-
 	for _, tag := range args.Sets {
 		provider, _ := bp.M().GetPlugin(tag).(data_provider.DomainMatcherProvider)
 		if provider == nil {
 			return nil, fmt.Errorf("%s is not a DomainMatcherProvider", tag)
 		}
 		m := provider.GetDomainMatcher()
-		ds.mg = append(ds.mg, m)
+		ds.sets = append(ds.sets, m)
 	}
 	return ds, nil
 }

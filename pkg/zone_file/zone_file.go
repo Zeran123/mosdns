@@ -27,7 +27,8 @@ import (
 )
 
 type Matcher struct {
-	m map[dns.Question][]dns.RR
+	count int
+	m     map[dns.Question][]dns.RR
 }
 
 func (m *Matcher) LoadFile(s string) error {
@@ -59,9 +60,12 @@ func (m *Matcher) Load(r io.Reader) error {
 			Qclass: h.Class,
 		}
 		m.m[q] = append(m.m[q], rr)
+		m.count++
 	}
 	return parser.Err()
 }
+
+func (m *Matcher) Len() int { return m.count }
 
 func (m *Matcher) Search(q dns.Question) []dns.RR {
 	q.Name = strings.ToLower(q.Name)
