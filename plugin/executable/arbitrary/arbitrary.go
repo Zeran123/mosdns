@@ -29,6 +29,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"os"
 	"strings"
+	"sync/atomic"
 )
 
 const PluginType = "arbitrary"
@@ -45,38 +46,49 @@ type Args struct {
 var _ sequence.Executable = (*Arbitrary)(nil)
 
 type Arbitrary struct {
-	m *zone_file.Matcher
+	m atomic.Pointer[zone_file.Matcher]
 }
 
 func NewArbitrary(args *Args) (*Arbitrary, error) {
+	return newArbitrary(nil, args)
+}
+
+func newArbitrary(bp *coremain.BP, args *Args) (*Arbitrary, error) {
+	p := new(Arbitrary)
+	err := coremain.LoadRules(bp, args.Files, &p.m, args.build)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (args *Args) build() (*zone_file.Matcher, int, error) {
 	m := new(zone_file.Matcher)
 	for i, s := range args.Rules {
 		if err := m.Load(strings.NewReader(s)); err != nil {
-			return nil, fmt.Errorf("failed to load rr #%d [%s], %w", i, s, err)
+			return nil, 0, fmt.Errorf("failed to load rr #%d [%s], %w", i, s, err)
 		}
 	}
 	for i, file := range args.Files {
 		b, err := os.ReadFile(file)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read file #%d [%s], %w", i, file, err)
+			return nil, 0, fmt.Errorf("failed to read file #%d [%s], %w", i, file, err)
 		}
 		if err := m.Load(bytes.NewReader(b)); err != nil {
-			return nil, fmt.Errorf("failed to load rr file #%d [%s], %w", i, file, err)
+			return nil, 0, fmt.Errorf("failed to load rr file #%d [%s], %w", i, file, err)
 		}
 	}
-	return &Arbitrary{
-		m: m,
-	}, nil
+	return m, m.Len(), nil
 }
 
 func (a *Arbitrary) Exec(_ context.Context, qCtx *query_context.Context) error {
-	if r := a.m.Reply(qCtx.Q()); r != nil {
+	if r := a.m.Load().Reply(qCtx.Q()); r != nil {
 		qCtx.SetResponse(r)
 	}
 	return nil
 }
 
-func Init(_ *coremain.BP, v any) (any, error) {
+func Init(bp *coremain.BP, v any) (any, error) {
 	args := v.(*Args)
-	return NewArbitrary(args)
+	return newArbitrary(bp, args)
 }

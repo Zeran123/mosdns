@@ -31,6 +31,7 @@ import (
 	"go.uber.org/zap"
 	"os"
 	"strings"
+	"sync/atomic"
 )
 
 const PluginType = "redirect"
@@ -47,11 +48,11 @@ type Args struct {
 }
 
 type Redirect struct {
-	m *domain.MixMatcher[string]
+	m atomic.Pointer[domain.MixMatcher[string]]
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	r, err := NewRedirect(args.(*Args))
+	r, err := newRedirect(bp, args.(*Args))
 	if err != nil {
 		return nil, err
 	}
@@ -60,6 +61,19 @@ func Init(bp *coremain.BP, args any) (any, error) {
 }
 
 func NewRedirect(args *Args) (*Redirect, error) {
+	return newRedirect(nil, args)
+}
+
+func newRedirect(bp *coremain.BP, args *Args) (*Redirect, error) {
+	p := new(Redirect)
+	err := coremain.LoadRules(bp, args.Files, &p.m, args.build)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (args *Args) build() (*domain.MixMatcher[string], int, error) {
 	parseFunc := func(s string) (p, v string, err error) {
 		f := strings.Fields(s)
 		if len(f) != 2 {
@@ -71,19 +85,19 @@ func NewRedirect(args *Args) (*Redirect, error) {
 	m.SetDefaultMatcher(domain.MatcherFull)
 	for i, rule := range args.Rules {
 		if err := domain.Load[string](m, rule, parseFunc); err != nil {
-			return nil, fmt.Errorf("failed to load rule #%d %s, %w", i, rule, err)
+			return nil, 0, fmt.Errorf("failed to load rule #%d %s, %w", i, rule, err)
 		}
 	}
 	for i, file := range args.Files {
 		b, err := os.ReadFile(file)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read file #%d %s, %w", i, file, err)
+			return nil, 0, fmt.Errorf("failed to read file #%d %s, %w", i, file, err)
 		}
 		if err := domain.LoadFromTextReader[string](m, bytes.NewReader(b), parseFunc); err != nil {
-			return nil, fmt.Errorf("failed to load file #%d %s, %w", i, file, err)
+			return nil, 0, fmt.Errorf("failed to load file #%d %s, %w", i, file, err)
 		}
 	}
-	return &Redirect{m: m}, nil
+	return m, m.Len(), nil
 }
 
 func (r *Redirect) Exec(ctx context.Context, qCtx *query_context.Context, next sequence.ChainWalker) error {
@@ -93,7 +107,7 @@ func (r *Redirect) Exec(ctx context.Context, qCtx *query_context.Context, next s
 	}
 
 	orgQName := q.Question[0].Name
-	redirectTarget, ok := r.m.Match(orgQName)
+	redirectTarget, ok := r.m.Load().Match(orgQName)
 	if !ok {
 		return next.ExecNext(ctx, qCtx)
 	}
@@ -126,5 +140,5 @@ func (r *Redirect) Exec(ctx context.Context, qCtx *query_context.Context, next s
 }
 
 func (r *Redirect) Len() int {
-	return r.m.Len()
+	return r.m.Load().Len()
 }

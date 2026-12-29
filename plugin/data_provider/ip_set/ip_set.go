@@ -28,6 +28,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 )
 
 const PluginType = "ip_set"
@@ -49,30 +50,37 @@ type Args struct {
 var _ data_provider.IPMatcherProvider = (*IPSet)(nil)
 
 type IPSet struct {
-	mg []netlist.Matcher
+	local atomic.Pointer[netlist.List]
+	sets  MatcherGroup
 }
 
 func (d *IPSet) GetIPMatcher() netlist.Matcher {
-	return MatcherGroup(d.mg)
+	return d
+}
+
+func (d *IPSet) Match(addr netip.Addr) bool {
+	return d.local.Load().Match(addr) || d.sets.Match(addr)
 }
 
 func NewIPSet(bp *coremain.BP, args *Args) (*IPSet, error) {
 	p := &IPSet{}
-
-	l := netlist.NewList()
-	if err := LoadFromIPsAndFiles(args.IPs, args.Files, l); err != nil {
+	err := coremain.LoadRules(bp, args.Files, &p.local, func() (*netlist.List, int, error) {
+		l := netlist.NewList()
+		if err := LoadFromIPsAndFiles(args.IPs, args.Files, l); err != nil {
+			return nil, 0, err
+		}
+		l.Sort()
+		return l, l.Len(), nil
+	})
+	if err != nil {
 		return nil, err
-	}
-	l.Sort()
-	if l.Len() > 0 {
-		p.mg = append(p.mg, l)
 	}
 	for _, tag := range args.Sets {
 		provider, _ := bp.M().GetPlugin(tag).(data_provider.IPMatcherProvider)
 		if provider == nil {
 			return nil, fmt.Errorf("%s is not an IPMatcherProvider", tag)
 		}
-		p.mg = append(p.mg, provider.GetIPMatcher())
+		p.sets = append(p.sets, provider.GetIPMatcher())
 	}
 	return p, nil
 }

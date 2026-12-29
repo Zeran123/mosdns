@@ -6,6 +6,21 @@
 
 docker 镜像: [docker hub](https://hub.docker.com/r/irinesistiana/mosdns)
 
+## v5 规则热重载
+
+在配置顶层设置 `api: {http: "127.0.0.1:8080"}`，为使用 `files` 的 `domain_set`、`ip_set`、`hosts`、`redirect`、`arbitrary` 指定 `tag`。首次启用 API 需重启。之后向 `/plugins/{tag}/reload` 发送 POST 即可重新读取该插件的全部文件。
+
+OpenWrt 更新脚本可在 v2dat 成功解包并替换完文件后，对内容有变化的插件逐个执行以下命令。将示例标签和端口换成实际值。
+
+```sh
+for tag in geosite_cn geoip_cn; do
+  result=$(curl -fsS -X POST "http://127.0.0.1:8080/plugins/$tag/reload") || exit 1
+  echo "$result" | grep -Eq '^\{"entries":[0-9]+\}$' || exit 1
+done
+```
+
+成功返回 `{"entries":123}`，计数包含本插件的内联规则，不含引用的其他集合。空文件可清空文件规则。读取或解析失败返回 HTTP 500，保留该插件原有规则，详情见日志。各插件独立更新，引用它们的 `sets` 和查询流程自动生效。重载不清缓存，位于规则之前的缓存仍可能返回已有答案。配置变更和匿名 `&file` 仍需重启。
+
 ## v5 构建和缓存
 
 使用 Go 1.25.5 或更高版本构建。测试和发布使用 Go 1.26。运行 `mosdns start -c examples/cache.yaml` 可在本机 1053 端口试用 UDP、TCP 共享缓存。示例默认只使用有效记录。
