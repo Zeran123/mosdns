@@ -162,3 +162,70 @@ func TestTimerPrefetchAfterLazyHits(t *testing.T) {
 	require.Equal(t, 3.0, testutil.ToFloat64(c.lazyHitTotal))
 	require.Eventually(t, func() bool { return testutil.ToFloat64(scheduled) > 0 }, 4*time.Second, 10*time.Millisecond)
 }
+
+func TestTimerPrefetchLongTTL(t *testing.T) {
+	c := NewCache(&Args{LazyCacheTTL: 7200, PrefetchInterval: 10}, Opts{})
+	defer c.Close()
+
+	q := new(dns.Msg).SetQuestion("longttl.test.", dns.TypeA)
+	k := key(getMsgKey(q))
+	reply := new(dns.Msg).SetReply(q)
+	reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "longttl.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}}}
+	next := sequence.NewChainWalker([]*sequence.ChainNode{{E: sequence.ExecutableFunc(func(_ context.Context, qc *query_context.Context) error {
+		if qc.R() == nil {
+			qc.SetResponse(reply.Copy())
+		}
+		return nil
+	})}}, nil)
+
+	for i := 0; i < 5; i++ {
+		require.NoError(t, c.Exec(t.Context(), query_context.NewContext(q.Copy()), next))
+	}
+	v, _, ok := c.backend.Get(k)
+	require.True(t, ok)
+
+	interval := 10 * time.Second
+	scheduled := c.refreshTotal.WithLabelValues("scheduled", "success")
+
+	// Past 2*interval (20s) without queries, the hot entry must stay retained for its 300s TTL.
+	c.prefetchOnce(v.storedTime.Add(30*time.Second), interval)
+	c.hot.Lock()
+	_, stillHot := c.hot.entries[k]
+	c.hot.Unlock()
+	require.True(t, stillHot)
+	require.Zero(t, testutil.ToFloat64(scheduled))
+
+	// Within interval+1s of expiration (290s elapsed, 10s left), scheduled prefetch must fire.
+	c.prefetchOnce(v.storedTime.Add(290*time.Second), interval)
+	require.Eventually(t, func() bool { return testutil.ToFloat64(scheduled) == 1 }, time.Second, 10*time.Millisecond)
+
+	// Past ttl+interval without any new client queries, the idle hot entry must be evicted.
+	c.prefetchOnce(v.storedTime.Add(320*time.Second), interval)
+	c.hot.Lock()
+	_, stillHot = c.hot.entries[k]
+	c.hot.Unlock()
+	require.False(t, stillHot)
+}
+
+func TestTimerPrefetchLongTTLRealLoop(t *testing.T) {
+	c := NewCache(&Args{LazyCacheTTL: 60, PrefetchInterval: 1}, Opts{})
+	defer c.Close()
+
+	q := new(dns.Msg).SetQuestion("longloop.test.", dns.TypeA)
+	reply := new(dns.Msg).SetReply(q)
+	reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "longloop.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 4}}}
+	next := sequence.NewChainWalker([]*sequence.ChainNode{{E: sequence.ExecutableFunc(func(_ context.Context, qc *query_context.Context) error {
+		if qc.R() == nil {
+			qc.SetResponse(reply.Copy())
+		}
+		return nil
+	})}}, nil)
+
+	for i := 0; i < 4; i++ {
+		require.NoError(t, c.Exec(t.Context(), query_context.NewContext(q.Copy()), next))
+	}
+
+	// TTL (4s) > 2*PrefetchInterval (2s): with no further client queries, scheduled prefetch still fires before expiry.
+	scheduled := c.refreshTotal.WithLabelValues("scheduled", "success")
+	require.Eventually(t, func() bool { return testutil.ToFloat64(scheduled) >= 1 }, 5*time.Second, 20*time.Millisecond)
+}

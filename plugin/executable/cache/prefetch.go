@@ -54,6 +54,31 @@ func (c *Cache) trackHot(k key, v *item, q *query_context.Context, next sequence
 	c.hot.entries[k] = &hotQuery{hits: hits, last: time.Now(), query: q.Copy(), next: next}
 }
 
+func hotIdleWindow(v *item, interval time.Duration) time.Duration {
+	window := 2 * interval
+	if !v.storedTime.IsZero() && v.expirationTime.After(v.storedTime) {
+		if ttlWindow := v.expirationTime.Sub(v.storedTime) + interval; ttlWindow > window {
+			window = ttlWindow
+		}
+	}
+	return window
+}
+
+func (c *Cache) prefetchOnce(now time.Time, interval time.Duration) {
+	c.hot.Lock()
+	defer c.hot.Unlock()
+	for k, h := range c.hot.entries {
+		v, _, ok := c.backend.Get(k)
+		if !ok || now.Sub(h.last) > hotIdleWindow(v, interval) || len(v.resp.Answer) == 0 {
+			delete(c.hot.entries, k)
+			continue
+		}
+		if v.expirationTime.Sub(now) <= interval+min(interval/10, time.Second) {
+			c.schedule(k, v, h.query, h.next, "scheduled")
+		}
+	}
+}
+
 func (c *Cache) prefetchLoop() {
 	interval := time.Duration(c.args.PrefetchInterval) * time.Second
 	ticker := time.NewTicker(interval)
@@ -63,18 +88,7 @@ func (c *Cache) prefetchLoop() {
 		case <-c.refreshCtx.Done():
 			return
 		case now := <-ticker.C:
-			c.hot.Lock()
-			for k, h := range c.hot.entries {
-				v, _, ok := c.backend.Get(k)
-				if !ok || now.Sub(h.last) > 2*interval || len(v.resp.Answer) == 0 {
-					delete(c.hot.entries, k)
-					continue
-				}
-				if v.expirationTime.Sub(now) <= interval+min(interval/10, time.Second) {
-					c.schedule(k, v, h.query, h.next, "scheduled")
-				}
-			}
-			c.hot.Unlock()
+			c.prefetchOnce(now, interval)
 		}
 	}
 }
