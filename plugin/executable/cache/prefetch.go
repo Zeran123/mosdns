@@ -22,8 +22,12 @@ type hotSet struct {
 
 // Keep only the top N recent keys. Reuse the original chain and client routing
 // context; do not synthesize a fresh lookup using a different resolver.
-func (c *Cache) trackHot(k key, hits uint32, q *query_context.Context, next sequence.ChainWalker) {
+func (c *Cache) trackHot(k key, v *item, q *query_context.Context, next sequence.ChainWalker) {
 	if opt := q.Q().IsEdns0(); opt != nil && len(opt.Option) > 0 {
+		return
+	}
+	hits := v.hotHits.Add(1)
+	if hits < 3 {
 		return
 	}
 	c.hot.Lock()

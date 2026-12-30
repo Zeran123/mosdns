@@ -143,7 +143,8 @@ func getMsgKey(q *dns.Msg) string {
 type item struct {
 	staleUntil     time.Time
 	retryAfter     atomic.Int64
-	hits           atomic.Uint32
+	freshHits      atomic.Uint32
+	hotHits        atomic.Uint32
 	refreshing     atomic.Bool
 	resp           *dns.Msg
 	storedTime     time.Time
@@ -258,6 +259,10 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 
 // save returns true when the response was cached.
 func (c *Cache) save(msgKey string, r *dns.Msg) bool {
+	return c.saveWithHistory(msgKey, r, nil)
+}
+
+func (c *Cache) saveWithHistory(msgKey string, r *dns.Msg, old *item) bool {
 	if r.Truncated {
 		return false
 	}
@@ -295,6 +300,10 @@ func (c *Cache) save(msgKey string, r *dns.Msg) bool {
 		resp:           copyNoOpt(r),
 		storedTime:     now,
 		expirationTime: now.Add(msgTtl),
+	}
+	// Scheduled popularity spans refreshes, while fresh hits belong to one TTL.
+	if old != nil && c.args.PrefetchInterval > 0 && r.Rcode == dns.RcodeSuccess && len(r.Answer) > 0 {
+		v.hotHits.Store(old.hotHits.Load())
 	}
 	c.store(key(msgKey), v, now.Add(cacheTtl))
 	return true
